@@ -1,4 +1,4 @@
-﻿using DlnaLib;
+using DlnaLib;
 using log4net.Repository.Hierarchy;
 using log4net;
 using System;
@@ -145,7 +145,8 @@ namespace DlnaPlayerApp
             {
                 if (relPaths[i] == relPath)
                 {
-                    _currentPlayIndex = Math.Max(i - 1, 0);
+                    // PlayNext 会先自增，首个视频要置为 -1 才不会跳过
+                    _currentPlayIndex = i - 1;
                     break;
                 }
             }
@@ -207,6 +208,11 @@ namespace DlnaPlayerApp
                     _seekPosition = AppConfig.Default.SkipTime;
                     LogUtils.Info(logger, $"Seek Position={_seekPosition}");
                 }
+                else
+                {
+                    // 上一首遗留的自动跳转目标不能带到新视频
+                    _seekPosition = null;
+                }
                 BeginInvoke(new Action(() =>
                 {
                     playItem.Selected = true;
@@ -261,14 +267,19 @@ namespace DlnaPlayerApp
 
             if (!string.IsNullOrEmpty(_seekPosition))
             {
-                var ts = TimeSpan.Parse(_seekPosition);
-                if (e.PositionInfo.RelTimeSpan > new TimeSpan(0, 0, 0))
+                if (!AppConfig.TryParseTime(_seekPosition, out var ts))
                 {
-                    if (e.PositionInfo.RelTimeSpan < new TimeSpan(0, 40, 0) && e.PositionInfo.RelTimeSpan >= ts)
+                    LogUtils.Warn(logger, $"忽略无效的跳转时间：{_seekPosition}");
+                    _seekPosition = null;
+                }
+                else if (e.PositionInfo.RelTimeSpan > TimeSpan.Zero)
+                {
+                    // 设备上报的进度可能因取整略小于目标，留少量容差避免每秒重复 Seek
+                    var tolerance = ts > TimeSpan.FromSeconds(5) ? TimeSpan.FromSeconds(5) : TimeSpan.Zero;
+                    if (e.PositionInfo.RelTimeSpan >= ts - tolerance)
                     {
-                        LogUtils.Info(logger, $"e.PositionInfo.RelTimeSpan={e.PositionInfo.RelTimeSpan} ts={ts}");
+                        LogUtils.Info(logger, $"当前进度 {e.PositionInfo.RelTimeSpan} 已到达跳转目标 {ts}，停止自动跳转");
                         _seekPosition = null;
-                        LogUtils.Info(logger, e.PositionInfo.RelTimeSpan.ToString());
                     }
                     else
                     {
@@ -368,15 +379,42 @@ namespace DlnaPlayerApp
 
         private void AddDevice(DlnaDevice device, bool saveToConfig)
         {
-            if (!_dlnaDevices.Contains(device))
+            var existing = _dlnaDevices.FirstOrDefault(d => !string.IsNullOrEmpty(d.DeviceId) && d.DeviceId == device.DeviceId);
+            if (existing != null)
             {
-                cbCurrentDevice.Items.Add(device);
-                _dlnaDevices.Add(device);
-
-                if (cbCurrentDevice.SelectedItem == null)
+                if (!string.Equals(existing.DeviceLocation, device.DeviceLocation, StringComparison.OrdinalIgnoreCase))
                 {
-                    cbCurrentDevice.SelectedItem = device;
+                    existing.DeviceLocation = device.DeviceLocation;
+                    existing.BaseUrl = device.BaseUrl;
+                    existing.ControlUrl = device.ControlUrl;
+                    existing.EventSubURL = device.EventSubURL;
+                    existing.DeviceName = device.DeviceName;
+                    existing.IsSubscribedEvents = false;
+                    existing.SID = string.Empty;
+
+                    if (DeviceConfig.Default.CurrentDevice != null && DeviceConfig.Default.CurrentDevice.DeviceId == existing.DeviceId)
+                    {
+                        DeviceConfig.Default.CurrentDevice = existing;
+                    }
+                    if (DlnaManager.Instance.CurrentDevice != null && DlnaManager.Instance.CurrentDevice.DeviceId == existing.DeviceId)
+                    {
+                        DlnaManager.Instance.CurrentDevice = existing;
+                        _ = DlnaManager.SubscribeAVTransportEvents(existing, AppHelper.BuildCallbackUrl(existing.BaseUrl));
+                    }
+                    if (saveToConfig)
+                    {
+                        DeviceConfig.Default.SaveConfig();
+                    }
                 }
+                return;
+            }
+
+            cbCurrentDevice.Items.Add(device);
+            _dlnaDevices.Add(device);
+
+            if (cbCurrentDevice.SelectedItem == null)
+            {
+                cbCurrentDevice.SelectedItem = device;
             }
 
             if (saveToConfig)

@@ -1,7 +1,10 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Net.Sockets;
 using System.Net;
+using System.Security;
 using System.Text;
 using log4net;
 using System.Threading;
@@ -18,14 +21,21 @@ namespace DlnaLib
         private static readonly ILog logger = LogManager.GetLogger(typeof(DlnaManager));
         private const int PLAY_STATE_QUERY_INTERVAL = 1000;
 
-        private Thread _findDeviceThread;
         private bool disposedValue;
 
-        private UdpClient _udpClient;
-
-        private Timer _discoverTimer;
-
         private Timer _playStateQueryTimer;
+
+        private readonly object _discoverLock = new object();
+        private CancellationTokenSource _discoverCts;
+
+        // 单线程渲染器被并发请求同时占用时会排队超时，所有控制/状态请求都经这把锁串行化
+        private readonly object _deviceRequestLock = new object();
+        private const int DeviceRequestTimeoutMs = 5000;
+        private const int QueryFailureRediscoverThreshold = 3;
+        private const int DeviceRediscoverIntervalMs = 30000;
+        private DateTime _lastDeviceRediscoverUtc = DateTime.MinValue;
+        private int _consecutiveQueryFailures;
+        private bool _queryFailureLogged;
 
         public event EventHandler<DeviceFoundEventArgs> DeviceFound;
         public event EventHandler<EventArgs> DiscoverFinished;
@@ -37,11 +47,6 @@ namespace DlnaLib
 
         private DlnaManager()
         {
-            _udpClient = new UdpClient
-            {
-                MulticastLoopback = true,
-            };
-            _discoverTimer = new Timer(DiscoverTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
             _playStateQueryTimer = new Timer(PlayStateQueryTimerCallback, null, PLAY_STATE_QUERY_INTERVAL, Timeout.Infinite);
         }
 
@@ -67,23 +72,20 @@ namespace DlnaLib
                     return;
                 }
 
-                PositionInfo positionInfo = null;
-                TransportInfo transportInfo = null;
-                if (CurrentDevice.SupportGetPositionInfo)
+                // 控制命令进行中时跳过这一轮，避免轮询占用单线程渲染器导致命令超时
+                if (!Monitor.TryEnter(_deviceRequestLock))
                 {
-                    positionInfo = GetPositionInfo();
-                    if (positionInfo != null)
-                    {
-                        CurrentDevice.CurrentTrackURI = positionInfo.TrackURI;
-                    }
-                }
-                if (CurrentDevice.SupportGetTransportInfo)
-                {
-                    transportInfo = GetTransportInfo();
+                    return;
                 }
 
-                PlayPositionInfo?.Invoke(this, new PlayPositionInfoEventArgs(CurrentDevice, positionInfo, transportInfo));
-
+                try
+                {
+                    QueryPlayState();
+                }
+                finally
+                {
+                    Monitor.Exit(_deviceRequestLock);
+                }
             }
             catch (Exception ex)
             {
@@ -95,88 +97,327 @@ namespace DlnaLib
             }
         }
 
-        private void DiscoverTimerCallback(object state)
+        private void QueryPlayState()
         {
-            StopDiscoverDLNADevices();
+            var device = CurrentDevice;
+            PositionInfo positionInfo = null;
+            TransportInfo transportInfo = null;
+            var queryFailed = false;
+            if (device.SupportGetPositionInfo)
+            {
+                positionInfo = GetPositionInfo(out var positionFailed);
+                if (positionInfo != null)
+                {
+                    device.CurrentTrackURI = positionInfo.TrackURI;
+                }
+                queryFailed = positionFailed;
+            }
+            if (device.SupportGetTransportInfo && !queryFailed)
+            {
+                transportInfo = GetTransportInfo();
+                queryFailed = transportInfo == null && device.SupportGetTransportInfo;
+            }
 
-            DiscoverFinished?.Invoke(this, null);
+            if (queryFailed)
+            {
+                _consecutiveQueryFailures++;
+                if (!_queryFailureLogged)
+                {
+                    _queryFailureLogged = true;
+                    LogUtils.Warn(logger, "设备状态查询超时或失败，投屏可能仍在继续，将自动重试");
+                }
+            }
+            else
+            {
+                if (_consecutiveQueryFailures > 0)
+                {
+                    LogUtils.Info(logger, "设备状态查询已恢复");
+                }
+                _consecutiveQueryFailures = 0;
+                _queryFailureLogged = false;
+            }
+
+            // 单次超时不代表端口已变；连续多次失败才限频 SSDP 重新定位，避免投屏中打扰渲染器
+            if (_consecutiveQueryFailures >= QueryFailureRediscoverThreshold &&
+                DateTime.UtcNow - _lastDeviceRediscoverUtc >= TimeSpan.FromMilliseconds(DeviceRediscoverIntervalMs) &&
+                ReferenceEquals(device, CurrentDevice))
+            {
+                _lastDeviceRediscoverUtc = DateTime.UtcNow;
+                if (RefreshDeviceLocation(device, 2000, out var locationChanged) && locationChanged)
+                {
+                    _consecutiveQueryFailures = 0;
+                    _queryFailureLogged = false;
+                    LogUtils.Info(logger, $"设备状态查询失败，已重新定位设备地址：{device.DeviceName} - {device.DeviceLocation}");
+                    DevicePropertyChanged?.Invoke(this, new DevicePropertyChangedEventArgs(device));
+                }
+            }
+
+            PlayPositionInfo?.Invoke(this, new PlayPositionInfoEventArgs(device, positionInfo, transportInfo));
         }
 
-        public void DiscoverDLNADevices(int discoverTimeSec = 3)
+        public void DiscoverDLNADevices(int discoverTimeSec = 5)
         {
-            Task.Factory.StartNew(() =>
+            var cts = new CancellationTokenSource();
+            lock (_discoverLock)
             {
-                StopDiscoverDLNADevices();
+                _discoverCts?.Cancel();
+                _discoverCts = cts;
+            }
 
-                _findDeviceThread = new Thread(InternalDiscoverDLNADevices);
-                _findDeviceThread.Start();
-
-                _discoverTimer.Change(discoverTimeSec * 1000, Timeout.Infinite);
-            });
+            Task.Run(() => RunDiscoveryAsync(discoverTimeSec, cts));
         }
 
         public void StopDiscoverDLNADevices()
         {
-            _findDeviceThread?.Abort();
-            _findDeviceThread = null;
+            lock (_discoverLock)
+            {
+                _discoverCts?.Cancel();
+            }
         }
 
-        private void InternalDiscoverDLNADevices()
+        private async Task RunDiscoveryAsync(int discoverTimeSec, CancellationTokenSource cts)
         {
-            var endPoint = new IPEndPoint(IPAddress.Parse("239.255.255.250"), 1900);
+            var token = cts.Token;
+            var deviceTasks = new List<Task>();
+            try
+            {
+                using (var udpClient = new UdpClient(AddressFamily.InterNetwork))
+                {
+                    udpClient.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
 
-            var message = "M-SEARCH * HTTP/1.1\r\n" +
-                             "HOST: 239.255.255.250:1900\r\n" +
-                             "MAN: \"ssdp:discover\"\r\n" +
-                             "MX: 2\r\n" +
-                             "ST: ssdp:all\r\n\r\n";
+                    var endPoint = new IPEndPoint(IPAddress.Parse("239.255.255.250"), 1900);
+                    var message = "M-SEARCH * HTTP/1.1\r\n" +
+                                     "HOST: 239.255.255.250:1900\r\n" +
+                                     "MAN: \"ssdp:discover\"\r\n" +
+                                     "MX: 2\r\n" +
+                                     "ST: ssdp:all\r\n\r\n";
+                    var bytes = Encoding.ASCII.GetBytes(message);
+                    await udpClient.SendAsync(bytes, bytes.Length, endPoint).ConfigureAwait(false);
 
-            var bytes = Encoding.ASCII.GetBytes(message);
+                    // 同一设备会对 ssdp:all 返回多条响应，重复拉取描述会拖慢发现并挤掉后响应的设备
+                    var foundLocations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var deadline = DateTime.UtcNow.AddSeconds(discoverTimeSec);
 
-            _udpClient.Send(bytes, bytes.Length, endPoint);
+                    while (!token.IsCancellationRequested)
+                    {
+                        var remaining = deadline - DateTime.UtcNow;
+                        if (remaining <= TimeSpan.Zero)
+                        {
+                            break;
+                        }
 
-            var remoteEndPoint = new IPEndPoint(IPAddress.Any, 0);
-            while (true)
+                        var receiveTask = udpClient.ReceiveAsync();
+                        var completed = await Task.WhenAny(receiveTask, Task.Delay(remaining, token)).ConfigureAwait(false);
+                        if (completed != receiveTask)
+                        {
+                            break;
+                        }
+
+                        UdpReceiveResult result;
+                        try
+                        {
+                            result = await receiveTask.ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            LogUtils.Error(logger, ex.Message);
+                            continue;
+                        }
+
+                        var response = Encoding.Default.GetString(result.Buffer);
+                        var lines = response.Split(new string[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries);
+                        var locationLine = lines.FirstOrDefault(line => line.StartsWith("LOCATION:", StringComparison.InvariantCultureIgnoreCase));
+                        if (locationLine == null)
+                        {
+                            continue;
+                        }
+
+                        var parts = locationLine.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length < 2)
+                        {
+                            continue;
+                        }
+                        var deviceLocation = parts[1].Trim();
+
+                        if (!foundLocations.Add(deviceLocation))
+                        {
+                            continue;
+                        }
+
+                        // 描述下载异步进行，不能阻塞继续接收后面的 SSDP 响应
+                        deviceTasks.Add(LoadDeviceAsync(deviceLocation, token));
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                LogUtils.Error(logger, ex.Message);
+            }
+            finally
             {
                 try
                 {
-                    var receivedBytes = _udpClient.Receive(ref remoteEndPoint);
-                    var response = Encoding.Default.GetString(receivedBytes);
+                    await Task.WhenAll(deviceTasks).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // 单个设备描述失败不能阻止本轮发现结束通知
+                }
 
-                    // 解析响应中的LOCATION头部信息
-                    var lines = response.Split(new string[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries);
-                    var location = lines.FirstOrDefault(line => line.StartsWith("LOCATION:", StringComparison.InvariantCultureIgnoreCase));
-                    //var serviceType = lines.FirstOrDefault(line => line.StartsWith("ST:", StringComparison.InvariantCultureIgnoreCase));
-
-                    //if (serviceType != null)
-                    //{
-                    //    if (!serviceType.Contains("urn:schemas-upnp-org:service:AVTransport:1"))
-                    //    {
-                    //        continue;
-                    //    }
-                    //}
-
-                    if (location != null)
+                bool isCurrent;
+                lock (_discoverLock)
+                {
+                    isCurrent = ReferenceEquals(_discoverCts, cts);
+                    if (isCurrent)
                     {
-                        var parts = location.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        var deviceLocation = parts[1];
+                        _discoverCts = null;
+                    }
+                }
+                cts.Dispose();
 
-                        var eventArgs = new DeviceFoundEventArgs(deviceLocation);
-                        if (eventArgs.IsValid())
+                if (isCurrent)
+                {
+                    try
+                    {
+                        DiscoverFinished?.Invoke(this, null);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogUtils.Error(logger, ex.Message);
+                    }
+                }
+            }
+        }
+
+        private async Task LoadDeviceAsync(string deviceLocation, CancellationToken cancellationToken)
+        {
+            try
+            {
+                var device = await DlnaDevice.CreateAsync(deviceLocation, cancellationToken).ConfigureAwait(false);
+                if (cancellationToken.IsCancellationRequested || !device.IsValid())
+                {
+                    return;
+                }
+                DeviceFound?.Invoke(this, new DeviceFoundEventArgs(device));
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                LogUtils.Error(logger, ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 部分渲染器（例如 Actions-Micro）的 UPnP HTTP 端口重启后会变化，缓存的地址会失效，
+        /// 需要在控制失败时用 SSDP 重新定位同一台设备。
+        /// </summary>
+        public static bool RefreshDeviceLocation(DlnaDevice device, int timeoutMs = 2000)
+        {
+            return RefreshDeviceLocation(device, timeoutMs, out _);
+        }
+
+        public static bool RefreshDeviceLocation(DlnaDevice device, int timeoutMs, out bool locationChanged)
+        {
+            locationChanged = false;
+            if (device == null || string.IsNullOrEmpty(device.DeviceId) || device.DeviceId == "Unknown")
+            {
+                return false;
+            }
+
+            var location = FindDeviceLocation(device.DeviceId, timeoutMs);
+            if (string.IsNullOrEmpty(location))
+            {
+                return false;
+            }
+
+            if (string.Equals(location, device.DeviceLocation, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var freshDevice = new DlnaDevice(location);
+            if (!freshDevice.IsValid() || string.IsNullOrEmpty(freshDevice.ControlUrl))
+            {
+                return false;
+            }
+
+            device.DeviceLocation = freshDevice.DeviceLocation;
+            device.BaseUrl = freshDevice.BaseUrl;
+            device.ControlUrl = freshDevice.ControlUrl;
+            device.EventSubURL = freshDevice.EventSubURL;
+            device.DeviceName = freshDevice.DeviceName;
+            device.IsSubscribedEvents = false;
+            device.SID = string.Empty;
+            locationChanged = true;
+
+            LogUtils.Info(logger, $"设备地址已更新：{device.DeviceName} - {location}");
+            return true;
+        }
+
+        private static string FindDeviceLocation(string deviceId, int timeoutMs)
+        {
+            try
+            {
+                using (var udpClient = new UdpClient(AddressFamily.InterNetwork))
+                {
+                    udpClient.Client.ReceiveTimeout = timeoutMs;
+
+                    var endPoint = new IPEndPoint(IPAddress.Parse("239.255.255.250"), 1900);
+                    var message = "M-SEARCH * HTTP/1.1\r\n" +
+                                     "HOST: 239.255.255.250:1900\r\n" +
+                                     "MAN: \"ssdp:discover\"\r\n" +
+                                     "MX: 2\r\n" +
+                                     "ST: ssdp:all\r\n\r\n";
+                    var bytes = Encoding.ASCII.GetBytes(message);
+                    udpClient.Send(bytes, bytes.Length, endPoint);
+
+                    var remoteEndPoint = new IPEndPoint(IPAddress.Any, 0);
+                    var deadline = DateTime.Now.AddMilliseconds(timeoutMs);
+                    while (DateTime.Now < deadline)
+                    {
+                        byte[] receivedBytes;
+                        try
                         {
-                            DeviceFound?.Invoke(this, eventArgs);
+                            receivedBytes = udpClient.Receive(ref remoteEndPoint);
+                        }
+                        catch (SocketException)
+                        {
+                            break;
+                        }
+
+                        var response = Encoding.Default.GetString(receivedBytes);
+                        var lines = response.Split(new string[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries);
+
+                        var usn = lines.FirstOrDefault(line => line.StartsWith("USN:", StringComparison.InvariantCultureIgnoreCase));
+                        var location = lines.FirstOrDefault(line => line.StartsWith("LOCATION:", StringComparison.InvariantCultureIgnoreCase));
+                        if (usn == null || location == null)
+                        {
+                            continue;
+                        }
+                        if (usn.IndexOf(deviceId, StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            continue;
+                        }
+
+                        var parts = location.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length > 1)
+                        {
+                            return parts[1];
                         }
                     }
                 }
-                catch (ThreadAbortException)
-                {
-                    // Ignore
-                }
-                catch (Exception ex)
-                {
-                    LogUtils.Error(logger, ex.Message);
-                }
             }
+            catch (Exception ex)
+            {
+                LogUtils.Error(logger, ex.Message);
+            }
+
+            return null;
         }
 
         public static async Task SubscribeAVTransportEvents(DlnaDevice dlnaDevice, string callbackUrl)
@@ -194,6 +435,10 @@ namespace DlnaLib
                 }
 
                 var request = WebRequest.Create(new Uri(dlnaDevice.EventSubURL)) as HttpWebRequest;
+                // 局域网设备必须直连，走系统代理会返回 400/502 并导致控制失败
+                request.Proxy = null;
+                request.Timeout = DeviceRequestTimeoutMs;
+                request.ReadWriteTimeout = DeviceRequestTimeoutMs;
                 request.Method = "SUBSCRIBE";
                 request.UserAgent = "DlnaPlayer/1.0";
                 request.Headers["CALLBACK"] = $"<{callbackUrl}>";
@@ -202,17 +447,31 @@ namespace DlnaLib
 
                 try
                 {
-                    var requestStream = request.GetRequestStream();
-                    var response = request.GetResponse() as HttpWebResponse;
-                    if (response.StatusCode == HttpStatusCode.OK)
+                    lock (Instance._deviceRequestLock)
                     {
-                        dlnaDevice.IsSubscribedEvents = true;
-                        dlnaDevice.SID = response.Headers["SID"].ToString();
-                        LogUtils.Info(logger, "Subscribe dlna events success");
-                    }
-                    else
-                    {
-                        LogUtils.Error(logger, "Subscribe dlna events failed, Status Code: " + response.StatusCode);
+                        if (dlnaDevice.IsSubscribedEvents)
+                        {
+                            return;
+                        }
+
+                        request.ContentLength = 0;
+                        using (var requestStream = request.GetRequestStream())
+                        {
+                        }
+                        // 必须关闭响应释放连接，否则默认每主机 2 个连接会被订阅占满，后续查询全部排队超时
+                        using (var response = request.GetResponse() as HttpWebResponse)
+                        {
+                            if (response != null && response.StatusCode == HttpStatusCode.OK)
+                            {
+                                dlnaDevice.IsSubscribedEvents = true;
+                                dlnaDevice.SID = response.Headers["SID"] ?? string.Empty;
+                                LogUtils.Info(logger, "Subscribe dlna events success");
+                            }
+                            else
+                            {
+                                LogUtils.Error(logger, "Subscribe dlna events failed, Status Code: " + response?.StatusCode);
+                            }
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -237,23 +496,39 @@ namespace DlnaLib
                 }
 
                 var request = WebRequest.Create(new Uri(dlnaDevice.EventSubURL)) as HttpWebRequest;
+                request.Proxy = null;
+                request.Timeout = DeviceRequestTimeoutMs;
+                request.ReadWriteTimeout = DeviceRequestTimeoutMs;
                 request.Method = "UNSUBSCRIBE";
                 request.UserAgent = "DlnaPlayer/1.0";
                 request.Headers["SID"] = dlnaDevice.SID;
 
                 try
                 {
-                    var requestStream = request.GetRequestStream();
-                    var response = request.GetResponse() as HttpWebResponse;
-                    if (response.StatusCode == HttpStatusCode.OK)
+                    lock (Instance._deviceRequestLock)
                     {
-                        dlnaDevice.IsSubscribedEvents = false;
-                        dlnaDevice.SID = string.Empty;
-                        LogUtils.Info(logger, "Unsubscribe dlna events success");
-                    }
-                    else
-                    {
-                        LogUtils.Error(logger, "Unsubscribe dlna events failed, Status Code: " + response.StatusCode);
+                        if (!dlnaDevice.IsSubscribedEvents)
+                        {
+                            return;
+                        }
+
+                        request.ContentLength = 0;
+                        using (var requestStream = request.GetRequestStream())
+                        {
+                        }
+                        using (var response = request.GetResponse() as HttpWebResponse)
+                        {
+                            if (response != null && response.StatusCode == HttpStatusCode.OK)
+                            {
+                                dlnaDevice.IsSubscribedEvents = false;
+                                dlnaDevice.SID = string.Empty;
+                                LogUtils.Info(logger, "Unsubscribe dlna events success");
+                            }
+                            else
+                            {
+                                LogUtils.Error(logger, "Unsubscribe dlna events failed, Status Code: " + response?.StatusCode);
+                            }
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -263,7 +538,34 @@ namespace DlnaLib
             });
         }
 
+        private HttpWebRequest CreateSoapRequest(string action)
+        {
+            return CreateSoapRequest(CurrentDevice.ControlUrl, action);
+        }
+
+        private static HttpWebRequest CreateSoapRequest(string controlUrl, string action)
+        {
+            var request = (HttpWebRequest)WebRequest.Create(controlUrl);
+            request.Proxy = null;
+            request.Method = "POST";
+            request.ContentType = "text/xml";
+            request.Timeout = DeviceRequestTimeoutMs;
+            request.ReadWriteTimeout = DeviceRequestTimeoutMs;
+            // 渲染器重启后连接池里的旧连接已不可用，短连接可以避免复用失效连接
+            request.KeepAlive = false;
+            request.Headers.Add("SOAPAction", $"\"urn:schemas-upnp-org:service:AVTransport:1#{action}\"");
+            return request;
+        }
+
         public bool SendVideoToDLNA(string videoUrl, out string errorMsg)
+        {
+            lock (_deviceRequestLock)
+            {
+                return SendVideoToDLNA(videoUrl, true, out errorMsg);
+            }
+        }
+
+        private bool SendVideoToDLNA(string videoUrl, bool allowRefreshDevice, out string errorMsg)
         {
             try
             {
@@ -274,12 +576,13 @@ namespace DlnaLib
                     errorMsg = "未选择播放设备";
                     return false;
                 }
+                if (string.IsNullOrEmpty(CurrentDevice.ControlUrl))
+                {
+                    errorMsg = "当前设备不支持播放控制";
+                    return false;
+                }
 
-                // 创建HTTP请求
-                var request = (HttpWebRequest)WebRequest.Create(CurrentDevice.ControlUrl);
-                request.Method = "POST";
-                request.ContentType = "text/xml";
-                request.Headers.Add("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"");
+                var request = CreateSoapRequest("SetAVTransportURI");
 
                 // 发送视频URL
                 var body = $@"<?xml version=""1.0""?>
@@ -287,7 +590,7 @@ namespace DlnaLib
                                 <s:Body>
                                     <u:SetAVTransportURI xmlns:u=""urn:schemas-upnp-org:service:AVTransport:1"">
                                         <InstanceID>0</InstanceID>
-                                        <CurrentURI>{videoUrl}</CurrentURI>
+                                        <CurrentURI>{SecurityElement.Escape(videoUrl)}</CurrentURI>
                                         <CurrentURIMetaData></CurrentURIMetaData>
                                     </u:SetAVTransportURI>
                                 </s:Body>
@@ -301,17 +604,38 @@ namespace DlnaLib
                     stream.Write(byteBody, 0, byteBody.Length);
                 }
 
-                var response = request.GetResponse() as HttpWebResponse;
-                if (response != null && response.StatusCode == HttpStatusCode.OK)
+                using (var response = request.GetResponse() as HttpWebResponse)
                 {
-                    CurrentDevice.CurrentTrackURI = videoUrl;
-
-                    return true;
+                    if (response == null || response.StatusCode != HttpStatusCode.OK)
+                    {
+                        errorMsg = GetResponseText(response);
+                        LogUtils.Debug(logger, errorMsg);
+                        return false;
+                    }
                 }
 
-                // 获取响应
-                var responseText = GetResponseText(response);
-                LogUtils.Debug(logger, responseText);
+                CurrentDevice.CurrentTrackURI = videoUrl;
+
+                // Actions-Micro 等渲染器收到 SetAVTransportURI 后不会自动播放，必须再显式调用 Play
+                if (!StartPlayback(out errorMsg))
+                {
+                    // 不支持状态查询的渲染器可能在收到 URI 后自行播放，不能仅凭 Play 失败判定投屏失败
+                    if (CurrentDevice.SupportGetTransportInfo)
+                    {
+                        var transportInfo = GetTransportInfo();
+                        if (transportInfo == null || transportInfo.CurrentTransportState != EnumTransportState.PLAYING)
+                        {
+                            return false;
+                        }
+                    }
+                    errorMsg = "";
+                }
+                return true;
+            }
+            catch (WebException ex) when (allowRefreshDevice && ex.Response == null && RefreshDeviceLocation(CurrentDevice))
+            {
+                DevicePropertyChanged?.Invoke(this, new DevicePropertyChangedEventArgs(CurrentDevice));
+                return SendVideoToDLNA(videoUrl, false, out errorMsg);
             }
             catch (Exception ex)
             {
@@ -328,11 +652,7 @@ namespace DlnaLib
                 {
                     return null;
                 }
-                // 创建HTTP请求
-                var request = (HttpWebRequest)WebRequest.Create(CurrentDevice.ControlUrl);
-                request.Method = "POST";
-                request.ContentType = "text/xml";
-                request.Headers.Add("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#GetTransportInfo\"");
+                var request = CreateSoapRequest("GetTransportInfo");
 
                 // 发送获取播放状态信息的请求
                 var body = @"<?xml version=""1.0""?>
@@ -353,7 +673,7 @@ namespace DlnaLib
                 }
 
                 // 获取响应
-                var response = (HttpWebResponse)request.GetResponse();
+                using (var response = (HttpWebResponse)request.GetResponse())
                 using (var reader = new StreamReader(response.GetResponseStream()))
                 {
                     var responseXml = reader.ReadToEnd();
@@ -367,13 +687,20 @@ namespace DlnaLib
             }
             catch (Exception ex)
             {
-                LogUtils.Error(logger, ex.Message);
+                if (IsTransportFailure(ex))
+                {
+                    LogUtils.Debug(logger, ex.Message);
+                }
+                else
+                {
+                    LogUtils.Error(logger, ex.Message);
+                }
 
                 if (ex is WebException webException)
                 {
-                    if (webException.Response is HttpWebResponse webResponse)
+                    using (var webResponse = webException.Response as HttpWebResponse)
                     {
-                        if (webResponse.StatusCode == HttpStatusCode.NotImplemented)
+                        if (webResponse != null && webResponse.StatusCode == HttpStatusCode.NotImplemented)
                         {
                             CurrentDevice.SupportGetTransportInfo = false;
                             DevicePropertyChanged?.Invoke(this, new DevicePropertyChangedEventArgs(CurrentDevice));
@@ -393,11 +720,7 @@ namespace DlnaLib
                 {
                     return null;
                 }
-                // 创建HTTP请求
-                var request = (HttpWebRequest)WebRequest.Create(CurrentDevice.ControlUrl);
-                request.Method = "POST";
-                request.ContentType = "text/xml";
-                request.Headers.Add("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#GetMediaInfo\"");
+                var request = CreateSoapRequest("GetMediaInfo");
 
                 // 发送获取播放状态信息的请求
                 var body = @"<?xml version=""1.0""?>
@@ -418,7 +741,7 @@ namespace DlnaLib
                 }
 
                 // 获取响应
-                var response = (HttpWebResponse)request.GetResponse();
+                using (var response = (HttpWebResponse)request.GetResponse())
                 using (var reader = new StreamReader(response.GetResponseStream()))
                 {
                     var responseXml = reader.ReadToEnd();
@@ -428,13 +751,20 @@ namespace DlnaLib
             }
             catch (Exception ex)
             {
-                LogUtils.Error(logger, ex.Message);
+                if (IsTransportFailure(ex))
+                {
+                    LogUtils.Debug(logger, ex.Message);
+                }
+                else
+                {
+                    LogUtils.Error(logger, ex.Message);
+                }
 
                 if (ex is WebException webException)
                 {
-                    if (webException.Response is HttpWebResponse webResponse)
+                    using (var webResponse = webException.Response as HttpWebResponse)
                     {
-                        if (webResponse.StatusCode == HttpStatusCode.NotImplemented)
+                        if (webResponse != null && webResponse.StatusCode == HttpStatusCode.NotImplemented)
                         {
                             CurrentDevice.SupportGetMediaInfo = false;
                             DevicePropertyChanged?.Invoke(this, new DevicePropertyChangedEventArgs(CurrentDevice));
@@ -446,19 +776,16 @@ namespace DlnaLib
             return null;
         }
 
-        private PositionInfo GetPositionInfo()
+        private PositionInfo GetPositionInfo(out bool transportFailed)
         {
+            transportFailed = false;
             try
             {
                 if (CurrentDevice == null || CurrentDevice.ControlUrl == null)
                 {
                     return null;
                 }
-                // 创建HTTP请求
-                var request = (HttpWebRequest)WebRequest.Create(CurrentDevice.ControlUrl);
-                request.Method = "POST";
-                request.ContentType = "text/xml";
-                request.Headers.Add("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#GetPositionInfo\"");
+                var request = CreateSoapRequest("GetPositionInfo");
 
                 // 发送获取播放状态信息的请求
                 var body = @"<?xml version=""1.0""?>
@@ -479,7 +806,7 @@ namespace DlnaLib
                 }
 
                 // 获取响应
-                var response = (HttpWebResponse)request.GetResponse();
+                using (var response = (HttpWebResponse)request.GetResponse())
                 using (var reader = new StreamReader(response.GetResponseStream()))
                 {
                     var responseXml = reader.ReadToEnd();
@@ -488,13 +815,21 @@ namespace DlnaLib
             }
             catch (Exception ex)
             {
-                LogUtils.Error(logger, ex.Message);
+                transportFailed = IsTransportFailure(ex);
+                if (transportFailed)
+                {
+                    LogUtils.Debug(logger, ex.Message);
+                }
+                else
+                {
+                    LogUtils.Error(logger, ex.Message);
+                }
 
                 if (ex is WebException webException)
                 {
-                    if (webException.Response is HttpWebResponse webResponse)
+                    using (var webResponse = webException.Response as HttpWebResponse)
                     {
-                        if (webResponse.StatusCode == HttpStatusCode.NotImplemented)
+                        if (webResponse != null && webResponse.StatusCode == HttpStatusCode.NotImplemented)
                         {
                             CurrentDevice.SupportGetPositionInfo = false;
                             DevicePropertyChanged?.Invoke(this, new DevicePropertyChangedEventArgs(CurrentDevice));
@@ -505,22 +840,52 @@ namespace DlnaLib
             return null;
         }
 
+        private static bool IsTransportFailure(Exception ex)
+        {
+            if (ex is WebException webException)
+            {
+                if (webException.Response != null)
+                {
+                    return false;
+                }
+                switch (webException.Status)
+                {
+                    case WebExceptionStatus.Timeout:
+                    case WebExceptionStatus.ConnectFailure:
+                    case WebExceptionStatus.ConnectionClosed:
+                    case WebExceptionStatus.KeepAliveFailure:
+                    case WebExceptionStatus.PipelineFailure:
+                    case WebExceptionStatus.ReceiveFailure:
+                    case WebExceptionStatus.SendFailure:
+                    case WebExceptionStatus.RequestCanceled:
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+            return ex is IOException || ex is SocketException;
+        }
+
         public bool StartPlayback(out string errorMsg)
+        {
+            lock (_deviceRequestLock)
+            {
+                return StartPlaybackCore(out errorMsg);
+            }
+        }
+
+        private bool StartPlaybackCore(out string errorMsg)
         {
             try
             {
                 errorMsg = "";
 
-                if (CurrentDevice != null)
+                if (CurrentDevice == null)
                 {
                     errorMsg = "开始播放失败：未选择设备";
                     return false;
                 }
-                // 创建HTTP请求
-                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(CurrentDevice.ControlUrl);
-                request.Method = "POST";
-                request.ContentType = "text/xml";
-                request.Headers.Add("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#Play\"");
+                var request = CreateSoapRequest("Play");
 
                 // 发送控制命令
                 string body = @"<?xml version=""1.0""?>
@@ -542,13 +907,14 @@ namespace DlnaLib
                 }
 
                 // 获取响应
-                HttpWebResponse response = (HttpWebResponse)request.GetResponse();
-
-                if (response != null && response.StatusCode == HttpStatusCode.OK)
+                using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    return true;
+                    if (response.StatusCode == HttpStatusCode.OK)
+                    {
+                        return true;
+                    }
+                    errorMsg = GetResponseText(response);
                 }
-                errorMsg = GetResponseText(response);
             }
             catch (Exception ex)
             {
@@ -559,6 +925,14 @@ namespace DlnaLib
 
         public bool PausePlayback(out string errorMsg)
         {
+            lock (_deviceRequestLock)
+            {
+                return PausePlaybackCore(out errorMsg);
+            }
+        }
+
+        private bool PausePlaybackCore(out string errorMsg)
+        {
             try
             {
                 errorMsg = "";
@@ -567,11 +941,7 @@ namespace DlnaLib
                     errorMsg = "暂停播放失败：未选择设备";
                     return false;
                 }
-                // 创建HTTP请求
-                var request = (HttpWebRequest)WebRequest.Create(CurrentDevice.ControlUrl);
-                request.Method = "POST";
-                request.ContentType = "text/xml";
-                request.Headers.Add("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#Pause\"");
+                var request = CreateSoapRequest("Pause");
 
                 // 发送控制命令
                 var body = @"<?xml version=""1.0""?>
@@ -592,14 +962,14 @@ namespace DlnaLib
                 }
 
                 // 获取响应
-                var response = (HttpWebResponse)request.GetResponse();
-
-                if (response != null && response.StatusCode == HttpStatusCode.OK)
+                using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    return true;
+                    if (response.StatusCode == HttpStatusCode.OK)
+                    {
+                        return true;
+                    }
+                    errorMsg = GetResponseText(response);
                 }
-                // 获取响应
-                errorMsg = GetResponseText(response);
             }
             catch (Exception ex)
             {
@@ -610,6 +980,14 @@ namespace DlnaLib
 
         public bool ResumePlayback(out string errorMsg)
         {
+            lock (_deviceRequestLock)
+            {
+                return ResumePlaybackCore(out errorMsg);
+            }
+        }
+
+        private bool ResumePlaybackCore(out string errorMsg)
+        {
             try
             {
                 errorMsg = "";
@@ -618,11 +996,7 @@ namespace DlnaLib
                     errorMsg = "继续播放失败：未选择设备";
                     return false;
                 }
-                // 创建HTTP请求
-                var request = (HttpWebRequest)WebRequest.Create(CurrentDevice.ControlUrl);
-                request.Method = "POST";
-                request.ContentType = "text/xml";
-                request.Headers.Add("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#Play\"");
+                var request = CreateSoapRequest("Play");
 
                 // 发送控制命令
                 var body = @"<?xml version=""1.0""?>
@@ -644,14 +1018,14 @@ namespace DlnaLib
                 }
 
                 // 获取响应
-                var response = (HttpWebResponse)request.GetResponse();
-
-                if (response != null && response.StatusCode == HttpStatusCode.OK)
+                using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    return true;
+                    if (response.StatusCode == HttpStatusCode.OK)
+                    {
+                        return true;
+                    }
+                    errorMsg = GetResponseText(response);
                 }
-                // 获取响应
-                errorMsg = GetResponseText(response);
             }
             catch (Exception ex)
             {
@@ -662,6 +1036,14 @@ namespace DlnaLib
 
         public bool StopPlayback(out string errorMsg)
         {
+            lock (_deviceRequestLock)
+            {
+                return StopPlaybackCore(out errorMsg);
+            }
+        }
+
+        private bool StopPlaybackCore(out string errorMsg)
+        {
             try
             {
                 errorMsg = "";
@@ -671,11 +1053,7 @@ namespace DlnaLib
                     errorMsg = "停止播放失败：未选择设备";
                     return false;
                 }
-                // 创建HTTP请求
-                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(CurrentDevice.ControlUrl);
-                request.Method = "POST";
-                request.ContentType = "text/xml";
-                request.Headers.Add("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#Stop\"");
+                var request = CreateSoapRequest("Stop");
 
                 // 发送控制命令
                 string body = @"<?xml version=""1.0""?>
@@ -696,13 +1074,14 @@ namespace DlnaLib
                 }
 
                 // 获取响应
-                var response = (HttpWebResponse)request.GetResponse();
-                if (response != null && response.StatusCode == HttpStatusCode.OK)
+                using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    return true;
+                    if (response.StatusCode == HttpStatusCode.OK)
+                    {
+                        return true;
+                    }
+                    errorMsg = GetResponseText(response);
                 }
-
-                errorMsg = GetResponseText(response);
             }
             catch (Exception ex)
             {
@@ -713,6 +1092,39 @@ namespace DlnaLib
 
         public bool Seek(string position, out string errorMsg)
         {
+            if (!TryNormalizeSeekPosition(position, out var normalized, out errorMsg))
+            {
+                return false;
+            }
+            lock (_deviceRequestLock)
+            {
+                return SeekCore(normalized, out errorMsg);
+            }
+        }
+
+        private static bool TryNormalizeSeekPosition(string position, out string normalized, out string errorMsg)
+        {
+            normalized = null;
+            errorMsg = "";
+            if (string.IsNullOrWhiteSpace(position))
+            {
+                errorMsg = "跳转失败：时间不能为空";
+                return false;
+            }
+
+            var formats = new[] { @"hh\:mm\:ss", @"h\:mm\:ss", @"hh\:m\:ss", @"h\:m\:ss" };
+            if (!TimeSpan.TryParseExact(position.Trim(), formats, CultureInfo.InvariantCulture, out var target) || target < TimeSpan.Zero)
+            {
+                errorMsg = $"跳转失败：时间格式应为 时:分:秒，当前为 {position}";
+                return false;
+            }
+
+            normalized = $"{(int)target.TotalHours:00}:{target.Minutes:00}:{target.Seconds:00}";
+            return true;
+        }
+
+        private bool SeekCore(string position, out string errorMsg)
+        {
             try
             {
                 errorMsg = "";
@@ -722,11 +1134,7 @@ namespace DlnaLib
                     errorMsg = "跳转进度失败：未选择设备";
                     return false;
                 }
-                // 创建HTTP请求
-                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(CurrentDevice.ControlUrl);
-                request.Method = "POST";
-                request.ContentType = "text/xml";
-                request.Headers.Add("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#Seek\"");
+                var request = CreateSoapRequest("Seek");
 
                 // 发送控制命令
                 string body = $@"<?xml version=""1.0""?>
@@ -749,13 +1157,14 @@ namespace DlnaLib
                 }
 
                 // 获取响应
-                var response = (HttpWebResponse)request.GetResponse();
-                if (response != null && response.StatusCode == HttpStatusCode.OK)
+                using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    return true;
+                    if (response.StatusCode == HttpStatusCode.OK)
+                    {
+                        return true;
+                    }
+                    errorMsg = GetResponseText(response);
                 }
-
-                errorMsg = GetResponseText(response);
             }
             catch (Exception ex)
             {
@@ -790,8 +1199,6 @@ namespace DlnaLib
             {
                 if (disposing)
                 {
-                    _udpClient?.Dispose();
-
                     StopDiscoverDLNADevices();
                 }
                 disposedValue = true;

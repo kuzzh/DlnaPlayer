@@ -1,4 +1,4 @@
-﻿using DlnaLib.Model;
+using DlnaLib.Model;
 using log4net;
 using System;
 
@@ -13,6 +13,11 @@ namespace DlnaLib.Event
         public DeviceFoundEventArgs(string deviceLocation)
         {
             DlnaDevice = new DlnaDevice(deviceLocation);
+        }
+
+        public DeviceFoundEventArgs(DlnaDevice dlnaDevice)
+        {
+            DlnaDevice = dlnaDevice;
         }
 
         public bool IsValid()

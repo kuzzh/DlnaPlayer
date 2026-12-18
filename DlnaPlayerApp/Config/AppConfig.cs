@@ -1,6 +1,6 @@
-﻿using DlnaPlayerApp.Utils;
+using DlnaPlayerApp.Utils;
+using System;
 using System.Configuration;
-using System.Text.RegularExpressions;
 
 namespace DlnaPlayerApp.Config
 {
@@ -38,29 +38,38 @@ namespace DlnaPlayerApp.Config
 
         public static bool IsValidSkipTime(string skipTime)
         {
-            if (string.IsNullOrEmpty(skipTime))
+            return TryParseTime(skipTime, out _);
+        }
+
+        /// <summary>
+        /// 统一校验 时:分:秒 文本，避免未校验的时间拼进 SOAP Seek 请求。
+        /// </summary>
+        public static bool TryParseTime(string timeText, out TimeSpan time)
+        {
+            time = TimeSpan.Zero;
+            if (string.IsNullOrWhiteSpace(timeText))
             {
                 return false;
             }
-            var pattern = "\\d{1,2}:\\d{1,2}:\\d{1,2}";
-            var regex = new Regex(pattern);
-            return regex.IsMatch(skipTime);
+            var parts = timeText.Trim().Split(':');
+            if (parts.Length != 3 ||
+                !int.TryParse(parts[0], out var hours) ||
+                !int.TryParse(parts[1], out var minutes) ||
+                !int.TryParse(parts[2], out var seconds))
+            {
+                return false;
+            }
+            if (hours < 0 || minutes < 0 || minutes > 59 || seconds < 0 || seconds > 59)
+            {
+                return false;
+            }
+            time = new TimeSpan(hours, minutes, seconds);
+            return true;
         }
 
         public static bool NeedSkip(string skipTime)
         {
-            if (!IsValidSkipTime(skipTime))
-            {
-                return false;
-            }
-            foreach (var ch in skipTime)
-            {
-                if (ch != '0' && ch != ':')
-                {
-                    return true;
-                }
-            }
-            return false;
+            return TryParseTime(skipTime, out var time) && time > TimeSpan.Zero;
         }
 
         private void LoadConfig()

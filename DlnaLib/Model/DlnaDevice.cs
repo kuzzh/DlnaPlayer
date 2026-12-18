@@ -1,4 +1,4 @@
-﻿using DlnaLib.Utils;
+using DlnaLib.Utils;
 using log4net;
 using Newtonsoft.Json;
 using System;
@@ -8,6 +8,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 
@@ -16,6 +17,12 @@ namespace DlnaLib.Model
     public class DlnaDevice : IEquatable<DlnaDevice>
     {
         private static readonly ILog logger = LogManager.GetLogger(typeof(DlnaDevice));
+
+        // 设备描述请求必须有界：轮询和发现都可能卡在这台响应缓慢的渲染器上
+        private static readonly HttpClient DescriptionHttpClient = new HttpClient(new HttpClientHandler { UseProxy = false })
+        {
+            Timeout = TimeSpan.FromSeconds(5)
+        };
 
         public string DeviceId { get; set; }
         public string DeviceName { get; set; }
@@ -52,33 +59,64 @@ namespace DlnaLib.Model
             }
             try
             {
-                var uri = new Uri(deviceLocation);
-                BaseUrl = uri.GetLeftPart(UriPartial.Authority);
-
-                var httpClient = new HttpClient();
-                // 访问设备描述文档获取更多信息
-                //var descriptionXml = httpClient.GetStringAsync(deviceLocation).Result;
-                var descriptionXml = GetStringAsync(deviceLocation).Result;
-
-                // 解析设备描述文档，获取设备名称等信息
-                // 在这里你可以使用合适的XML解析方法来提取设备信息
-                // 这里仅作示例，你需要根据实际情况进行解析
-                DeviceName = GetDeviceNameFromDescriptionXml(descriptionXml);
-                DeviceId = GetDeviceIdFromDescriptionXml(descriptionXml);
-                var relControlUrl = GetControlUrlFromDescriptionXml(descriptionXml);
-                if (relControlUrl != null)
-                {
-                    ControlUrl = $"{BaseUrl}/{relControlUrl}";
-                }
-                var relEventSubUrl = GetEventSubUrlFromDescriptionXml(descriptionXml);
-                if (relEventSubUrl != null)
-                {
-                    EventSubURL = $"{BaseUrl}/{relEventSubUrl}";
-                }
+                var descriptionXml = GetStringAsync(deviceLocation, CancellationToken.None).GetAwaiter().GetResult();
+                ApplyDescription(descriptionXml);
             }
             catch (Exception ex)
             {
                 LogUtils.Error(logger, ex);
+            }
+        }
+
+        /// <summary>
+        /// 发现流程使用异步加载，避免同步等待设备描述阻塞接收后续 SSDP 响应。
+        /// </summary>
+        public static async Task<DlnaDevice> CreateAsync(string deviceLocation, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            var device = new DlnaDevice { DeviceLocation = deviceLocation };
+            if (string.IsNullOrEmpty(deviceLocation))
+            {
+                return device;
+            }
+
+            try
+            {
+                var descriptionXml = await GetStringAsync(deviceLocation, cancellationToken).ConfigureAwait(false);
+                device.ApplyDescription(descriptionXml);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                LogUtils.Error(logger, ex);
+            }
+
+            return device;
+        }
+
+        private void ApplyDescription(string descriptionXml)
+        {
+            if (string.IsNullOrEmpty(descriptionXml))
+            {
+                return;
+            }
+
+            var uri = new Uri(DeviceLocation);
+            BaseUrl = uri.GetLeftPart(UriPartial.Authority);
+
+            DeviceName = GetDeviceNameFromDescriptionXml(descriptionXml);
+            DeviceId = GetDeviceIdFromDescriptionXml(descriptionXml);
+            var relControlUrl = GetControlUrlFromDescriptionXml(descriptionXml);
+            if (relControlUrl != null)
+            {
+                ControlUrl = $"{BaseUrl}/{relControlUrl}";
+            }
+            var relEventSubUrl = GetEventSubUrlFromDescriptionXml(descriptionXml);
+            if (relEventSubUrl != null)
+            {
+                EventSubURL = $"{BaseUrl}/{relEventSubUrl}";
             }
         }
 
@@ -223,38 +261,16 @@ namespace DlnaLib.Model
             return DeviceName;
         }
 
-        private async Task<string> GetStringAsync(string url)
+        private static async Task<string> GetStringAsync(string url, CancellationToken cancellationToken)
         {
-            using (var client = new HttpClient())
+            // 局域网设备必须直连，走系统代理会返回 400/502 并导致控制失败
+            using (var response = await DescriptionHttpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false))
             {
-                try
+                response.EnsureSuccessStatusCode();
+                using (var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                using (var reader = new StreamReader(stream, Encoding.UTF8))
                 {
-                    // 发送 GET 请求
-                    var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
-                    response.EnsureSuccessStatusCode();
-
-                    // 获取响应头中的 Content-Type
-                    var contentType = response.Content.Headers.ContentType?.ToString() ?? "text/html; charset=utf-8";
-                    var charset = Regex.Match(contentType, @"(?<=charset=)[^\s]+").Value;
-
-                    // 如果没有指定字符集，默认使用 utf-8
-                    if (string.IsNullOrEmpty(charset))
-                    {
-                        charset = "utf-8";
-                    }
-
-                    // 获取响应流并使用指定的编码读取内容
-                    using (var stream = await response.Content.ReadAsStreamAsync())
-                    using (var reader = new StreamReader(stream, Encoding.UTF8))
-                    {
-                        var content = await reader.ReadToEndAsync();
-                        return content;
-                    }
-                }
-                catch (HttpRequestException e)
-                {
-                    Console.WriteLine($"Request error: {e.Message}");
-                    return "";
+                    return await reader.ReadToEndAsync().ConfigureAwait(false);
                 }
             }
         }

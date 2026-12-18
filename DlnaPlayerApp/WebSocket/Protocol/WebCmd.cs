@@ -1,4 +1,4 @@
-﻿using Newtonsoft.Json;
+using Newtonsoft.Json;
 
 namespace DlnaPlayerApp.WebSocket.Protocol
 {
@@ -6,6 +6,7 @@ namespace DlnaPlayerApp.WebSocket.Protocol
     {
         public WebCmdType CmdType { get; set; }
         public VideoItem VideoItem { get; set; }
+        public int? PositionSeconds { get; set; }
 
         public static WebCmd FromJson(string json)
         {

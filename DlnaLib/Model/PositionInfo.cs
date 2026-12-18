@@ -1,5 +1,6 @@
-﻿using System.Xml.Linq;
+using System.Xml.Linq;
 using System;
+using System.Globalization;
 using System.Xml.XPath;
 
 namespace DlnaLib.Model
@@ -28,20 +29,27 @@ namespace DlnaLib.Model
         {
             get
             {
-                if (string.IsNullOrEmpty(TrackDuration))
-                {
-                    return TimeSpan.Zero;
-                }
-                return TimeSpan.Parse(TrackDuration);
+                return ParseTimeSpan(TrackDuration);
             }
         }
         public TimeSpan RelTimeSpan
         {
             get
             {
-                if (string.IsNullOrEmpty(RelTime)) { return TimeSpan.Zero; }
-                return TimeSpan.Parse(RelTime);
+                return ParseTimeSpan(RelTime);
             }
+        }
+
+        private static TimeSpan ParseTimeSpan(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return TimeSpan.Zero;
+            }
+            // 部分渲染器在加载中会返回空值或 NOT_IMPLEMENTED，不能让它打断状态轮询
+            return TimeSpan.TryParse(value.Trim(), CultureInfo.InvariantCulture, out var time) && time >= TimeSpan.Zero
+                ? time
+                : TimeSpan.Zero;
         }
 
         public PositionInfo() { }

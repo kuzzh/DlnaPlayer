@@ -1,4 +1,4 @@
-﻿using DlnaLib;
+using DlnaLib;
 using DlnaLib.Event;
 using DlnaLib.Model;
 using DlnaLib.Utils;
@@ -42,6 +42,9 @@ namespace DlnaPlayerApp
         private ListViewItem _prevPlayingListViewItem;
 
         private string _seekPosition;
+
+        // 填充缓存设备时会触发选中事件，此时不能把第一项误存为当前设备
+        private bool _loadingDevices;
 
         private ListViewItem SelectedItem
         {
@@ -132,9 +135,17 @@ namespace DlnaPlayerApp
             }
         }
 
-        private void OnDevicePropertyChanged(object sender, DevicePropertyChangedEventArgs e)
+        private async void OnDevicePropertyChanged(object sender, DevicePropertyChangedEventArgs e)
         {
             DeviceConfig.Default.SaveConfig();
+
+            // 设备地址变化后旧的事件订阅已失效，需要按新地址重新订阅
+            if (e.Device == DlnaManager.Instance.CurrentDevice &&
+                !string.IsNullOrEmpty(e.Device.EventSubURL) &&
+                !e.Device.IsSubscribedEvents)
+            {
+                await DlnaManager.SubscribeAVTransportEvents(e.Device, AppHelper.BuildCallbackUrl(e.Device.BaseUrl));
+            }
         }
 
         protected override void OnLoad(EventArgs e)
@@ -152,18 +163,26 @@ namespace DlnaPlayerApp
 
                 LoadPlaylist(AppConfig.Default.MediaDir, true);
 
-                if (DeviceConfig.Default.Devices.Count <= 0)
+                _loadingDevices = true;
+                foreach (var device in DeviceConfig.Default.Devices)
                 {
-                    btnDiscoverDevices.PerformClick();
+                    AddDevice(device, false);
                 }
-                else
+                _loadingDevices = false;
+
+                var initialDevice = DeviceConfig.Default.CurrentDevice;
+                if (initialDevice == null || string.IsNullOrEmpty(initialDevice.ControlUrl))
                 {
-                    foreach (var device in DeviceConfig.Default.Devices)
-                    {
-                        AddDevice(device, false);
-                    }
-                    cbCurrentDevice.SelectedItem = DeviceConfig.Default.CurrentDevice ?? DeviceConfig.Default.Devices[0];
+                    initialDevice = DeviceConfig.Default.Devices.FirstOrDefault(d => !string.IsNullOrEmpty(d.ControlUrl));
                 }
+                if (initialDevice != null)
+                {
+                    cbCurrentDevice.SelectedItem = initialDevice;
+                }
+
+                // 渲染器的 UPnP 端口重启后会变化，启动时重新发现并刷新缓存中的设备地址
+                btnDiscoverDevices.Enabled = false;
+                DlnaManager.Instance.DiscoverDLNADevices();
             }
             catch (Exception ex)
             {
@@ -206,6 +225,11 @@ namespace DlnaPlayerApp
 
         private async void cbCurrentDevice_SelectedIndexChanged(object sender, EventArgs e)
         {
+            if (_loadingDevices)
+            {
+                return;
+            }
+
             var currentDevice = (DlnaDevice)cbCurrentDevice.SelectedItem;
 
             DlnaManager.Instance.CurrentDevice = currentDevice;
@@ -281,6 +305,10 @@ namespace DlnaPlayerApp
                             LogUtils.Error(logger, $"暂停失败：{errorMsg}");
                         }
                     }
+                    else
+                    {
+                        LogUtils.Warn(logger, $"操作失败：当前播放状态为 {DlnaManager.Instance.CurrentDevice.State}");
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -291,56 +319,105 @@ namespace DlnaPlayerApp
 
         private void btnContinuePlay_Click(object sender, EventArgs e)
         {
-            try
+            ContinuePlay(MRUListConfig.Default.MRUPlayedList.LastOrDefault());
+        }
+
+        private void ContinuePlay(MediaPlayInfo record)
+        {
+            if (record == null)
             {
-                var lastPalyed = MRUListConfig.Default.MRUPlayedList.Last();
-                var lastPlayedFile = lastPalyed.MediaFile;
-                var lastPlayedTime = lastPalyed.PlayedTime;
-                var lastPlayedDevice = lastPalyed.Device;
+                LogUtils.Info(logger, "没有可继续播放的记录");
+                return;
+            }
 
-                if (string.IsNullOrEmpty(lastPlayedFile) || string.IsNullOrEmpty(lastPlayedTime))
+            _waitForm.Show(this, () =>
+            {
+                try
                 {
-                    return;
-                }
-
-                if (!_dlnaDevices.Exists(d => d.DeviceName == lastPlayedDevice))
-                {
-                    LogUtils.Error(logger, "继续播放失败，设备不存在");
-                    return;
-                }
-                foreach (ListViewItem item in lvPlaylist.Items)
-                {
-                    if (Path.GetFileName(item.Tag.ToString()) == lastPlayedFile)
+                    if (!TryPlayFromRecord(record, out string errorMsg))
                     {
-                        _waitForm.Show(this, () =>
-                        {
-                            try
-                            {
-                                _currentPlayIndex = lvPlaylist.Items.IndexOf(item);
-                                DlnaManager.Instance.CurrentDevice = _dlnaDevices.FirstOrDefault(d => d.DeviceName == lastPlayedDevice);
-                                var nextFileUrl = AppHelper.BuildMediaUrl(item.Tag.ToString(), DlnaManager.Instance.CurrentDevice.BaseUrl);
-                                DlnaManager.Instance.StopPlayback(out string errorMsg);
-                                if (!DlnaManager.Instance.SendVideoToDLNA(nextFileUrl, out errorMsg))
-                                {
-                                    LogUtils.Error(logger, errorMsg);
-                                    return;
-                                }
-                                _seekPosition = lastPlayedTime.Split('/')[0];
-                            }
-                            catch (Exception ex)
-                            {
-                                LogUtils.Error(logger, $"继续播放失败：{ex.Message}");
-                            }
-                        });
-
-                        break;
+                        LogUtils.Error(logger, errorMsg);
                     }
                 }
-            }
-            catch (Exception ex)
+                catch (Exception ex)
+                {
+                    LogUtils.Error(logger, $"继续播放失败：{ex.Message}");
+                }
+            });
+        }
+
+        private bool TryPlayFromRecord(MediaPlayInfo record, out string errorMsg)
+        {
+            errorMsg = "";
+            if (record == null || string.IsNullOrEmpty(record.MediaFile))
             {
-                LogUtils.Error(logger, $"继续播放失败：{ex.Message}");
+                errorMsg = "继续播放失败：播放记录不完整";
+                return false;
             }
+
+            var device = _dlnaDevices.FirstOrDefault(d => d.DeviceName == record.Device);
+            if (device == null)
+            {
+                errorMsg = $"继续播放失败：设备[{record.Device}]不存在";
+                return false;
+            }
+
+            var index = FindPlaylistIndexByFileName(record.MediaFile);
+            if (index < 0)
+            {
+                errorMsg = $"继续播放失败：播放列表中找不到文件[{record.MediaFile}]";
+                return false;
+            }
+
+            var filePath = (string)Invoke(new Func<string>(() => lvPlaylist.Items[index].Tag.ToString()));
+            _currentPlayIndex = index;
+            DlnaManager.Instance.CurrentDevice = device;
+
+            var videoUrl = AppHelper.BuildMediaUrl(filePath, device.BaseUrl);
+            DlnaManager.Instance.StopPlayback(out _);
+
+            if (!DlnaManager.Instance.SendVideoToDLNA(videoUrl, out errorMsg))
+            {
+                errorMsg = $"继续播放失败：{errorMsg}";
+                return false;
+            }
+
+            // 等新曲目上报后再跳转，避免把旧进度发给上一首仍在播放的渲染器
+            var playedTime = (record.PlayedTime ?? "").Split('/')[0].Trim();
+            _seekPosition = AppConfig.TryParseTime(playedTime, out var position) && position > TimeSpan.Zero
+                ? playedTime
+                : null;
+
+            BeginInvoke(new Action(() =>
+            {
+                if (index >= lvPlaylist.Items.Count)
+                {
+                    return;
+                }
+                var playItem = lvPlaylist.Items[index];
+                playItem.Selected = true;
+                playItem.Focused = true;
+                lvPlaylist.Select();
+            }));
+
+            LogUtils.Info(logger, $"继续播放：{record.MediaFile} 进度 {record.PlayedTime} 设备 {record.Device}");
+            return true;
+        }
+
+        private int FindPlaylistIndexByFileName(string fileName)
+        {
+            if (InvokeRequired)
+            {
+                return (int)Invoke(new Func<int>(() => FindPlaylistIndexByFileName(fileName)));
+            }
+            for (var i = 0; i < lvPlaylist.Items.Count; i++)
+            {
+                if (Path.GetFileName(lvPlaylist.Items[i].Tag.ToString()) == fileName)
+                {
+                    return i;
+                }
+            }
+            return -1;
         }
 
         private void btnClearLog_Click(object sender, EventArgs e)
@@ -441,7 +518,68 @@ namespace DlnaPlayerApp
 
         private void btnMRU_Click(object sender, EventArgs e)
         {
-            MessageBox.Show(MRUListConfig.Default.ToString(), "最近播放");
+            var records = MRUListConfig.Default.MRUPlayedList;
+            if (records.Count == 0)
+            {
+                LogUtils.Info(logger, "最近播放列表为空");
+                return;
+            }
+
+            using (var form = new Form
+            {
+                Text = "最近播放",
+                Size = new Size(700, 420),
+                StartPosition = FormStartPosition.CenterParent,
+                MinimizeBox = false,
+                MaximizeBox = false,
+                ShowInTaskbar = false
+            })
+            {
+                var listView = new ListView
+                {
+                    Dock = DockStyle.Fill,
+                    View = View.Details,
+                    FullRowSelect = true,
+                    MultiSelect = false,
+                    HideSelection = false
+                };
+                listView.Columns.Add("文件", 310);
+                listView.Columns.Add("进度", 130);
+                listView.Columns.Add("设备", 200);
+                foreach (var record in Enumerable.Reverse(records))
+                {
+                    var item = new ListViewItem(record.MediaFile ?? "");
+                    item.SubItems.Add(record.PlayedTime ?? "");
+                    item.SubItems.Add(record.Device ?? "");
+                    item.Tag = record;
+                    listView.Items.Add(item);
+                }
+
+                MediaPlayInfo selected = null;
+                listView.DoubleClick += (s, args) =>
+                {
+                    if (listView.SelectedItems.Count <= 0)
+                    {
+                        return;
+                    }
+                    selected = listView.SelectedItems[0].Tag as MediaPlayInfo;
+                    form.Close();
+                };
+                form.Controls.Add(listView);
+                form.Controls.Add(new Label
+                {
+                    Text = "双击记录继续播放",
+                    Dock = DockStyle.Bottom,
+                    Height = 24,
+                    TextAlign = ContentAlignment.MiddleLeft
+                });
+                form.ShowDialog(this);
+
+                if (selected != null)
+                {
+                    ContinuePlay(selected);
+                }
+            }
         }
 
         private void tbSkipTime_TextChanged(object sender, EventArgs e)
@@ -457,11 +595,40 @@ namespace DlnaPlayerApp
 
         private void btnSkipTime_Click(object sender, EventArgs e)
         {
-            var skipTime = tbSkipTime.Text;
-            if (AppConfig.IsValidSkipTime(skipTime))
+            SeekTo(tbSkipTime.Text, "跳过片头");
+        }
+
+        private void btnToolStripSeekJump_Click(object sender, EventArgs e)
+        {
+            SeekTo(toolStripSeekTime.Text, "跳转");
+        }
+
+        private void SeekTo(string position, string actionName)
+        {
+            if (!AppConfig.TryParseTime(position, out _))
             {
-                DlnaManager.Instance.Seek(skipTime, out string errorMsg);
+                LogUtils.Error(logger, $"{actionName}失败：时间格式应为 时:分:秒，当前为 {position}");
+                return;
             }
+            if (DlnaManager.Instance.CurrentDevice == null)
+            {
+                LogUtils.Error(logger, $"{actionName}失败：未选择播放设备");
+                return;
+            }
+
+            // 手动跳转后不再补偿旧的自动跳转目标，避免与用户输入的时间冲突
+            _seekPosition = null;
+            _waitForm.Show(this, () =>
+            {
+                if (!DlnaManager.Instance.Seek(position, out string errorMsg))
+                {
+                    LogUtils.Error(logger, $"{actionName}失败：{errorMsg}");
+                }
+                else
+                {
+                    LogUtils.Info(logger, $"{actionName}成功：已跳转到 {position}");
+                }
+            });
         }
 
         private void tbMediaDir_TextChanged(object sender, EventArgs e)
@@ -475,6 +642,20 @@ namespace DlnaPlayerApp
             if (Directory.Exists(tbMediaDir.Text.Trim()))
             {
                 Process.Start("explorer.exe", tbMediaDir.Text.Trim());
+            }
+        }
+
+        private void lvPlaylist_MouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Right)
+            {
+                return;
+            }
+            var item = lvPlaylist.GetItemAt(e.X, e.Y);
+            if (item != null)
+            {
+                item.Selected = true;
+                item.Focused = true;
             }
         }
     }

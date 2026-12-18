@@ -1,9 +1,10 @@
-﻿using DlnaLib;
+using DlnaLib;
 using DlnaLib.Event;
 using DlnaLib.Utils;
 using DlnaPlayerApp.Utils;
 using DlnaPlayerApp.WebSocket.Protocol;
 using log4net;
+using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -67,6 +68,12 @@ namespace DlnaPlayerApp.WebSocket
                         break;
                     case WebCmdType.RefreshList:
                         HandleRefreshListCmd();
+                        break;
+                    case WebCmdType.StopPlay:
+                        HandleStopPlayCmd();
+                        break;
+                    case WebCmdType.Seek:
+                        HandleSeekCmd(webCmd.PositionSeconds);
                         break;
                     default:
                         break;
@@ -172,7 +179,7 @@ namespace DlnaPlayerApp.WebSocket
             var commonResponse = new CommonResponse
             {
                 Success = true,
-                CmdType = WebCmdType.ResumePlay,
+                CmdType = WebCmdType.RefreshList,
                 Message = ""
             };
             var json = commonResponse.ToJson();
@@ -181,6 +188,44 @@ namespace DlnaPlayerApp.WebSocket
                 if (!completed)
                 {
                     LogUtils.Error(logger, "向客户端发送刷新列表响应失败");
+                }
+            });
+        }
+
+        private void HandleStopPlayCmd()
+        {
+            var success = DlnaManager.Instance.StopPlayback(out string errorMsg);
+            SendCommonResponse(WebCmdType.StopPlay, success, errorMsg);
+        }
+
+        private void HandleSeekCmd(int? positionSeconds)
+        {
+            if (!positionSeconds.HasValue || positionSeconds.Value < 0)
+            {
+                SendCommonResponse(WebCmdType.Seek, false, "跳转失败：目标时间无效");
+                return;
+            }
+
+            var target = TimeSpan.FromSeconds(positionSeconds.Value);
+            var position = $"{(int)target.TotalHours:00}:{target.Minutes:00}:{target.Seconds:00}";
+            var success = DlnaManager.Instance.Seek(position, out string errorMsg);
+            SendCommonResponse(WebCmdType.Seek, success, errorMsg);
+        }
+
+        private void SendCommonResponse(WebCmdType cmdType, bool success, string message)
+        {
+            var commonResponse = new CommonResponse
+            {
+                Success = success,
+                CmdType = cmdType,
+                Message = message ?? ""
+            };
+            var json = commonResponse.ToJson();
+            SendAsync(json, completed =>
+            {
+                if (!completed)
+                {
+                    LogUtils.Error(logger, $"向客户端发送 {cmdType} 指令响应失败");
                 }
             });
         }

@@ -1,4 +1,4 @@
-﻿namespace DlnaPlayerApp.WebSocket.Protocol
+namespace DlnaPlayerApp.WebSocket.Protocol
 {
     public enum WebCmdType
     {
@@ -21,6 +21,14 @@
         /// <summary>
         /// 刷新列表
         /// </summary>
-        RefreshList = 4
+        RefreshList = 4,
+        /// <summary>
+        /// 停止播放
+        /// </summary>
+        StopPlay = 5,
+        /// <summary>
+        /// 跳转到指定进度
+        /// </summary>
+        Seek = 6
     }
 }

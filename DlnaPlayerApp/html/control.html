@@ -88,6 +88,20 @@
             text-align: center;
         }
 
+        .seek-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 10px;
+            font-size: 12px;
+            color: #333;
+        }
+
+        .seek-slider {
+            flex: 1;
+            min-width: 0;
+        }
+
         button {
             padding: 8px 12px;
             margin: 0 3px;
@@ -255,9 +269,23 @@
                 </div>
                 <span class="current-track">{{playState.CurrentVideo.Title}}</span>
             </div>
+            <div class="seek-row">
+                <span>{{formatTime(seekTarget)}}</span>
+                <input class="seek-slider"
+                       type="range"
+                       min="0"
+                       :max="Math.max(durationSeconds, 1)"
+                       step="1"
+                       :disabled="durationSeconds <= 0"
+                       v-model.number="seekTarget"
+                       v-on:input="onSeekInput"
+                       v-on:change="seekToTarget" />
+                <span>{{formatTime(durationSeconds)}}</span>
+            </div>
             <div class="player-controls">
                 <button v-on:click="pausePlay">暂停播放</button>
                 <button v-on:click="resumePlay">继续播放</button>
+                <button v-on:click="stopPlay">停止播放</button>
                 <button v-on:click="playPrev">上一个</button>
                 <button v-on:click="playNext">下一个</button>
             </div>
@@ -269,12 +297,14 @@
     </div>
 
     <script>
-        // 指令类型：0-查询播放状态 1-暂停播放 2-继续播放 3-播放视频 4-刷新列表
+        // 指令类型：0-查询播放状态 1-暂停播放 2-继续播放 3-播放视频 4-刷新列表 5-停止播放 6-跳转进度
         const QUERY_PLAY_STATE_CMD = 0;
         const PAUSE_PLAY_CMD = 1;
         const RESUME_PLAY_CMD = 2;
         const PLAY_VIDEO_CMD = 3;
         const REFRESH_LIST_CMD = 4;
+        const STOP_PLAY_CMD = 5;
+        const SEEK_CMD = 6;
         var app = new Vue({
             el: "#app",
             data: {
@@ -284,6 +314,8 @@
                 playState: {},
                 loadingVisible: false,
                 reconnectInterval: 2000,
+                seekTarget: 0,
+                seekDragging: false,
             },
             watch: {
                 loadingVisible: function (val) {
@@ -293,8 +325,67 @@
                         document.querySelector("body").classList.remove("no-scroll");
                     }
                 },
+                playState: function (val) {
+                    if (!this.seekDragging && val) {
+                        this.seekTarget = this.parseTime(val.RelTime);
+                    }
+                },
+            },
+            computed: {
+                durationSeconds: function () {
+                    return this.parseTime(this.playState.TrackDuration);
+                },
             },
             methods: {
+                parseTime(timeText) {
+                    if (!timeText) {
+                        return 0;
+                    }
+                    let parts = String(timeText).trim().split(":");
+                    if (parts.length !== 3) {
+                        return 0;
+                    }
+                    let hours = parseInt(parts[0], 10);
+                    let minutes = parseInt(parts[1], 10);
+                    let seconds = parseInt(parts[2], 10);
+                    if (isNaN(hours) || isNaN(minutes) || isNaN(seconds)) {
+                        return 0;
+                    }
+                    return Math.max(0, hours * 3600 + minutes * 60 + seconds);
+                },
+                formatTime(totalSeconds) {
+                    let value = Math.max(0, Math.floor(totalSeconds || 0));
+                    let hours = Math.floor(value / 3600);
+                    let minutes = Math.floor((value % 3600) / 60);
+                    let seconds = value % 60;
+                    return (
+                        String(hours).padStart(2, "0") + ":" +
+                        String(minutes).padStart(2, "0") + ":" +
+                        String(seconds).padStart(2, "0")
+                    );
+                },
+                onSeekInput() {
+                    this.seekDragging = true;
+                },
+                seekToTarget() {
+                    this.seekDragging = false;
+                    if (!this.ws || !this.connected || this.durationSeconds <= 0) {
+                        return;
+                    }
+                    this.loadingVisible = true;
+                    let target = Math.max(0, Math.min(Math.round(this.seekTarget), this.durationSeconds));
+                    this.ws.send(JSON.stringify({
+                        CmdType: SEEK_CMD,
+                        PositionSeconds: target,
+                    }));
+                },
+                stopPlay() {
+                    if (!this.ws || !this.connected) {
+                        return;
+                    }
+                    this.loadingVisible = true;
+                    this.ws.send(JSON.stringify({ CmdType: STOP_PLAY_CMD }));
+                },
                 queryPlayState() {
                     if (!this.ws || !this.connected) {
                         return;

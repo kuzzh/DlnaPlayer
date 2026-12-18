@@ -1,4 +1,4 @@
-﻿namespace DlnaPlayerApp
+namespace DlnaPlayerApp
 {
     partial class frmMain
     {
@@ -42,6 +42,9 @@
             this.btnDiscoverDevices = new System.Windows.Forms.Button();
             this.statusStrip1 = new System.Windows.Forms.StatusStrip();
             this.lblCurrentMediaInfo = new System.Windows.Forms.ToolStripStatusLabel();
+            this.toolStripSeekLabel = new System.Windows.Forms.ToolStripStatusLabel();
+            this.toolStripSeekTime = new System.Windows.Forms.ToolStripTextBox();
+            this.btnToolStripSeekJump = new System.Windows.Forms.ToolStripButton();
             this.cbCurrentDevice = new System.Windows.Forms.ComboBox();
             this.tbLog = new System.Windows.Forms.TextBox();
             this.btnClearLog = new System.Windows.Forms.Button();
@@ -120,6 +123,7 @@
             this.lvPlaylist.UseCompatibleStateImageBehavior = false;
             this.lvPlaylist.View = System.Windows.Forms.View.List;
             this.lvPlaylist.MouseDoubleClick += new System.Windows.Forms.MouseEventHandler(this.lvPlaylist_MouseDoubleClick);
+            this.lvPlaylist.MouseDown += new System.Windows.Forms.MouseEventHandler(this.lvPlaylist_MouseDown);
             // 
             // contextMenuStrip1
             // 
@@ -166,7 +170,10 @@
             // 
             this.statusStrip1.ImageScalingSize = new System.Drawing.Size(24, 24);
             this.statusStrip1.Items.AddRange(new System.Windows.Forms.ToolStripItem[] {
-            this.lblCurrentMediaInfo});
+            this.lblCurrentMediaInfo,
+            this.toolStripSeekLabel,
+            this.toolStripSeekTime,
+            this.btnToolStripSeekJump});
             this.statusStrip1.Location = new System.Drawing.Point(0, 803);
             this.statusStrip1.Name = "statusStrip1";
             this.statusStrip1.Padding = new System.Windows.Forms.Padding(1, 0, 21, 0);
@@ -179,6 +186,27 @@
             this.lblCurrentMediaInfo.Name = "lblCurrentMediaInfo";
             this.lblCurrentMediaInfo.Size = new System.Drawing.Size(0, 15);
             this.lblCurrentMediaInfo.TextAlign = System.Drawing.ContentAlignment.MiddleLeft;
+            // 
+            // toolStripSeekLabel
+            // 
+            this.toolStripSeekLabel.Name = "toolStripSeekLabel";
+            this.toolStripSeekLabel.Size = new System.Drawing.Size(60, 20);
+            this.toolStripSeekLabel.Text = "跳转到";
+            // 
+            // toolStripSeekTime
+            // 
+            this.toolStripSeekTime.AutoSize = false;
+            this.toolStripSeekTime.Name = "toolStripSeekTime";
+            this.toolStripSeekTime.Size = new System.Drawing.Size(90, 25);
+            this.toolStripSeekTime.Text = "00:00:00";
+            // 
+            // btnToolStripSeekJump
+            // 
+            this.btnToolStripSeekJump.DisplayStyle = System.Windows.Forms.ToolStripItemDisplayStyle.Text;
+            this.btnToolStripSeekJump.Name = "btnToolStripSeekJump";
+            this.btnToolStripSeekJump.Size = new System.Drawing.Size(52, 22);
+            this.btnToolStripSeekJump.Text = "跳转";
+            this.btnToolStripSeekJump.Click += new System.EventHandler(this.btnToolStripSeekJump_Click);
             // 
             // cbCurrentDevice
             // 
@@ -359,6 +387,9 @@
         private System.Windows.Forms.Button btnDiscoverDevices;
         private System.Windows.Forms.StatusStrip statusStrip1;
         private System.Windows.Forms.ToolStripStatusLabel lblCurrentMediaInfo;
+        private System.Windows.Forms.ToolStripStatusLabel toolStripSeekLabel;
+        private System.Windows.Forms.ToolStripTextBox toolStripSeekTime;
+        private System.Windows.Forms.ToolStripButton btnToolStripSeekJump;
         private System.Windows.Forms.ListView lvPlaylist;
         private System.Windows.Forms.Button btnSelectDir;
         private System.Windows.Forms.TextBox tbMediaDir;
@@ -381,4 +412,3 @@
         private System.Windows.Forms.Button btnSkipTime;
     }
 }
-

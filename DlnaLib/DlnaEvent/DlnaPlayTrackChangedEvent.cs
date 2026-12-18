@@ -23,8 +23,15 @@ namespace DlnaLib.DlnaEvent
         {
             return NumberOfTracks == 1 &&
                     CurrentTrack == 1 &&
-                    CurrentTrackDuration == "00:00:00" &&
-                    CurrentTrackDuration == "00:00:00";
+                    IsZeroDuration(CurrentTrackDuration);
+        }
+
+        private static bool IsZeroDuration(string duration)
+        {
+            // 部分渲染器返回 0:00:00 而不是 00:00:00，直接比较字符串会漏判播放结束
+            return !string.IsNullOrEmpty(duration) &&
+                   TimeSpan.TryParse(duration, out TimeSpan value) &&
+                   value == TimeSpan.Zero;
         }
 
         //<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">
