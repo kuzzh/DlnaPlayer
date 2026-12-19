@@ -1,5 +1,6 @@
 using DlnaLib;
 using DlnaLib.Event;
+using DlnaLib.Model;
 using DlnaLib.Utils;
 using DlnaPlayerApp.Utils;
 using DlnaPlayerApp.WebSocket.Protocol;
@@ -28,6 +29,11 @@ namespace DlnaPlayerApp.WebSocket
 
         private void OnPlayPositionInfo(object sender, PlayPositionInfoEventArgs e)
         {
+            // 传输状态单独更新，位置查询失败时播放/暂停按钮仍能反映真实状态
+            if (e.TransportInfo != null)
+            {
+                _playStateResponse.TransportState = e.TransportInfo.CurrentTransportState.ToString();
+            }
             if (e.TransportInfo == null || e.PositionInfo == null)
             {
                 return;
@@ -102,6 +108,10 @@ namespace DlnaPlayerApp.WebSocket
                 var success = frmMain.MainForm.PlayVideo(videoItem.RelPath, out string errorMsg);
                 commonResponse.Success = success;
                 commonResponse.Message = errorMsg;
+                if (success)
+                {
+                    _playStateResponse.TransportState = EnumTransportState.PLAYING.ToString();
+                }
             }
             var json = commonResponse.ToJson();
             SendAsync(json, completed =>
@@ -116,6 +126,10 @@ namespace DlnaPlayerApp.WebSocket
         private void HandlePausePlayCmd()
         {
             var success = DlnaManager.Instance.PausePlayback(out string errorMsg);
+            if (success)
+            {
+                _playStateResponse.TransportState = EnumTransportState.PAUSED_PLAYBACK.ToString();
+            }
             var commonResponse = new CommonResponse
             {
                 Success = success,
@@ -135,6 +149,10 @@ namespace DlnaPlayerApp.WebSocket
         private void HandleResumePlayCmd()
         {
             var success = DlnaManager.Instance.ResumePlayback(out string errorMsg);
+            if (success)
+            {
+                _playStateResponse.TransportState = EnumTransportState.PLAYING.ToString();
+            }
             var commonResponse = new CommonResponse
             {
                 Success = success,
@@ -195,6 +213,10 @@ namespace DlnaPlayerApp.WebSocket
         private void HandleStopPlayCmd()
         {
             var success = DlnaManager.Instance.StopPlayback(out string errorMsg);
+            if (success)
+            {
+                _playStateResponse.TransportState = EnumTransportState.STOPPED.ToString();
+            }
             SendCommonResponse(WebCmdType.StopPlay, success, errorMsg);
         }
 
