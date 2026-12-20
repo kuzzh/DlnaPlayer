@@ -16,6 +16,7 @@ import com.google.android.exoplayer2.ui.PlayerView;
 
 public class MainActivity extends Activity implements DmrController.UiListener {
     private static final String TAG = "DlnaReceiver";
+    private static final long NOW_BAR_HIDE_DELAY_MS = 3000L;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable addressRefresher = new Runnable() {
@@ -23,6 +24,12 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         public void run() {
             updateIdleInfo();
             uiHandler.postDelayed(this, 2000L);
+        }
+    };
+    private final Runnable nowBarHider = new Runnable() {
+        @Override
+        public void run() {
+            nowBar.setVisibility(View.GONE);
         }
     };
 
@@ -38,6 +45,8 @@ public class MainActivity extends Activity implements DmrController.UiListener {
     private DmrHttpServer httpServer;
     private SsdpServer ssdpServer;
     private String uuid;
+    private String lastMediaKey;
+    private String lastTransportState;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -97,8 +106,11 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         }
         boolean hasMedia = snapshot.uri != null && !snapshot.uri.isEmpty();
         idlePanel.setVisibility(hasMedia ? View.GONE : View.VISIBLE);
-        nowBar.setVisibility(hasMedia ? View.VISIBLE : View.GONE);
         if (!hasMedia) {
+            uiHandler.removeCallbacks(nowBarHider);
+            nowBar.setVisibility(View.GONE);
+            lastMediaKey = null;
+            lastTransportState = snapshot.transportState;
             updateIdleInfo();
             return;
         }
@@ -114,6 +126,23 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         }
         String title = snapshot.title == null || snapshot.title.isEmpty() ? snapshot.uri : snapshot.title;
         statusText.setText(label + " · " + title);
+
+        String mediaKey = snapshot.uri + "\u0000" + snapshot.title;
+        boolean playing = "PLAYING".equals(snapshot.transportState);
+        if (playing) {
+            // 播放中只在进入播放或切换视频时短暂提示，避免状态回调重置计时导致标题常驻。
+            boolean showBriefly = !"PLAYING".equals(lastTransportState) || !mediaKey.equals(lastMediaKey);
+            if (showBriefly) {
+                uiHandler.removeCallbacks(nowBarHider);
+                nowBar.setVisibility(View.VISIBLE);
+                uiHandler.postDelayed(nowBarHider, NOW_BAR_HIDE_DELAY_MS);
+            }
+        } else {
+            uiHandler.removeCallbacks(nowBarHider);
+            nowBar.setVisibility(View.VISIBLE);
+        }
+        lastMediaKey = mediaKey;
+        lastTransportState = snapshot.transportState;
     }
 
     @Override
