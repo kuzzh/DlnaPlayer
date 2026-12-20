@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DLNA 接收器</string>
+    <string name="idle_title">DLNA 接收器</string>
+    <string name="idle_waiting">等待手机或电脑投屏…</string>
+    <string name="idle_hint">请确保控制端与电视处于同一局域网，再选择 DLNA Receiver</string>
+    <string name="status_buffering">缓冲中…</string>
+    <string name="status_playing">正在播放</string>
+    <string name="status_paused">已暂停</string>
+    <string name="status_stopped">已停止</string>
+</resources>
