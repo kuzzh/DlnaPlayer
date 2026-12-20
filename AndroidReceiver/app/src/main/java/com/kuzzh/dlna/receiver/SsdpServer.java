@@ -100,46 +100,42 @@ final class SsdpServer {
             socket = localSocket;
 
             InetAddress group = InetAddress.getByName(SSDP_ADDRESS);
-            boolean joined = false;
-            for (NetworkInterface networkInterface : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                if (!networkInterface.isUp() || networkInterface.isLoopback() || !networkInterface.supportsMulticast()) {
-                    continue;
-                }
-                boolean hasIpv4 = false;
-                for (InetAddress address : Collections.list(networkInterface.getInetAddresses())) {
-                    if (address instanceof Inet4Address && !address.isLoopbackAddress() && !address.isLinkLocalAddress()) {
-                        hasIpv4 = true;
-                        break;
-                    }
-                }
-                if (!hasIpv4) {
-                    continue;
-                }
-                try {
-                    localSocket.joinGroup(new InetSocketAddress(group, SSDP_PORT), networkInterface);
-                    joined = true;
-                } catch (Exception e) {
-                    Log.d(TAG, "SSDP join failed on " + networkInterface.getName() + ": " + e.getMessage());
-                }
-            }
-            if (!joined) {
-                try {
-                    localSocket.joinGroup(group);
-                    joined = true;
-                } catch (Exception e) {
-                    Log.w(TAG, "SSDP joinGroup failed: " + e.getMessage());
-                }
-            }
             try {
                 localSocket.setTimeToLive(4);
             } catch (Exception ignored) {
             }
             localSocket.setSoTimeout(1000);
-            Log.i(TAG, "SSDP listening on " + SSDP_PORT + " joined=" + joined);
-            sendNotify("ssdp:alive");
-            long nextNotifyAt = System.currentTimeMillis() + NOTIFY_INTERVAL_MS;
+            boolean joined = false;
+            boolean joinFailureLogged = false;
+            long nextJoinAt = 0L;
+            long nextNotifyAt = 0L;
             byte[] buffer = new byte[8192];
             while (running) {
+                long now = System.currentTimeMillis();
+                if (!joined) {
+                    // 开机进入桌面时网络可能尚未就绪，持续重试组播组加入直到拿到可用 IPv4。
+                    if (now >= nextJoinAt) {
+                        joined = tryJoinGroup(localSocket, group);
+                        nextJoinAt = now + 2000L;
+                        if (joined) {
+                            Log.i(TAG, "SSDP listening on " + SSDP_PORT + " joined=true");
+                            nextNotifyAt = 0L;
+                            joinFailureLogged = false;
+                        } else if (!joinFailureLogged) {
+                            Log.w(TAG, "SSDP waiting for a usable network");
+                            joinFailureLogged = true;
+                        }
+                    }
+                    if (!joined) {
+                        try {
+                            Thread.sleep(200L);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 try {
                     DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
                     localSocket.receive(packet);
@@ -151,7 +147,7 @@ final class SsdpServer {
                     }
                     Log.d(TAG, "SSDP receive: " + e.getMessage());
                 }
-                long now = System.currentTimeMillis();
+                now = System.currentTimeMillis();
                 if (now >= nextNotifyAt) {
                     sendNotify("ssdp:alive");
                     nextNotifyAt = now + NOTIFY_INTERVAL_MS;
@@ -171,6 +167,42 @@ final class SsdpServer {
             }
             socket = null;
         }
+    }
+
+    private boolean tryJoinGroup(MulticastSocket localSocket, InetAddress group) {
+        boolean joined = false;
+        try {
+            for (NetworkInterface networkInterface : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!networkInterface.isUp() || networkInterface.isLoopback() || !networkInterface.supportsMulticast()) {
+                    continue;
+                }
+                boolean hasIpv4 = false;
+                for (InetAddress address : Collections.list(networkInterface.getInetAddresses())) {
+                    if (address instanceof Inet4Address && !address.isLoopbackAddress() && !address.isLinkLocalAddress()) {
+                        hasIpv4 = true;
+                        break;
+                    }
+                }
+                if (!hasIpv4) {
+                    continue;
+                }
+                try {
+                    localSocket.joinGroup(new InetSocketAddress(group, SSDP_PORT), networkInterface);
+                    joined = true;
+                } catch (Exception ignored) {
+                }
+            }
+            if (!joined) {
+                try {
+                    localSocket.joinGroup(group);
+                    joined = true;
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "SSDP join retry failed: " + e.getMessage());
+        }
+        return joined;
     }
 
     private void handlePacket(MulticastSocket localSocket, DatagramPacket packet) {

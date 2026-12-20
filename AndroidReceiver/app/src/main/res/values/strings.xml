@@ -8,4 +8,6 @@
     <string name="status_playing">正在播放</string>
     <string name="status_paused">已暂停</string>
     <string name="status_stopped">已停止</string>
+    <string name="weather_loading">正在获取天气…</string>
+    <string name="weather_unavailable">天气暂不可用</string>
 </resources>

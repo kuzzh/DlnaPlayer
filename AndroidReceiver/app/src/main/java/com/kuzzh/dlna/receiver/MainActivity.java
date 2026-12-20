@@ -1,6 +1,9 @@
 package com.kuzzh.dlna.receiver;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
@@ -14,9 +17,19 @@ import android.widget.TextView;
 
 import com.google.android.exoplayer2.ui.PlayerView;
 
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
 public class MainActivity extends Activity implements DmrController.UiListener {
     private static final String TAG = "DlnaReceiver";
     private static final long NOW_BAR_HIDE_DELAY_MS = 3000L;
+    private static final long WEATHER_REFRESH_MS = 30L * 60L * 1000L;
+    private static final long WEATHER_RETRY_MS = 60L * 1000L;
+    private static MainActivity sCurrent;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable addressRefresher = new Runnable() {
@@ -32,6 +45,13 @@ public class MainActivity extends Activity implements DmrController.UiListener {
             nowBar.setVisibility(View.GONE);
         }
     };
+    private final Runnable clockTicker = new Runnable() {
+        @Override
+        public void run() {
+            updateClock();
+            uiHandler.postDelayed(this, 1000L);
+        }
+    };
 
     private PlayerView playerView;
     private View idlePanel;
@@ -39,6 +59,11 @@ public class MainActivity extends Activity implements DmrController.UiListener {
     private TextView idleDeviceName;
     private TextView idleAddress;
     private TextView statusText;
+    private TextView clockTime;
+    private TextView clockDate;
+    private TextView weatherText;
+    private final SimpleDateFormat clockTimeFormat = new SimpleDateFormat("HH:mm", Locale.getDefault());
+    private final SimpleDateFormat clockDateFormat = new SimpleDateFormat("yyyy年M月d日 EEEE", Locale.CHINA);
 
     private DmrController controller;
     private GenaManager genaManager;
@@ -47,10 +72,23 @@ public class MainActivity extends Activity implements DmrController.UiListener {
     private String uuid;
     private String lastMediaKey;
     private String lastTransportState;
+    private ScheduledThreadPoolExecutor weatherExecutor;
+    private volatile boolean destroyed;
+    private boolean weatherLoaded;
+    private boolean receiverStopped;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        MainActivity previous = sCurrent;
+        sCurrent = this;
+        if (previous != null && previous != this) {
+            // HOME 与普通启动可能落在不同任务，系统会短暂保留两个实例；先释放旧实例占用的端口和播放器。
+            previous.stopReceiver();
+            if (previous.getTaskId() != getTaskId()) {
+                previous.finishAndRemoveTask();
+            }
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -65,6 +103,11 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         idleDeviceName = (TextView) findViewById(R.id.idle_device_name);
         idleAddress = (TextView) findViewById(R.id.idle_address);
         statusText = (TextView) findViewById(R.id.status_text);
+        clockTime = (TextView) findViewById(R.id.clock_time);
+        clockDate = (TextView) findViewById(R.id.clock_date);
+        weatherText = (TextView) findViewById(R.id.weather_text);
+        updateClock();
+        startWeather();
 
         uuid = Upnp.getDeviceUuid(this);
         controller = new DmrController(this);
@@ -105,15 +148,19 @@ public class MainActivity extends Activity implements DmrController.UiListener {
             return;
         }
         boolean hasMedia = snapshot.uri != null && !snapshot.uri.isEmpty();
-        idlePanel.setVisibility(hasMedia ? View.GONE : View.VISIBLE);
-        if (!hasMedia) {
+        boolean home = !hasMedia || "STOPPED".equals(snapshot.transportState);
+        if (home) {
             uiHandler.removeCallbacks(nowBarHider);
             nowBar.setVisibility(View.GONE);
+            playerView.setVisibility(View.GONE);
+            idlePanel.setVisibility(View.VISIBLE);
             lastMediaKey = null;
             lastTransportState = snapshot.transportState;
             updateIdleInfo();
             return;
         }
+        idlePanel.setVisibility(View.GONE);
+        playerView.setVisibility(View.VISIBLE);
         String label;
         if (snapshot.buffering && "PLAYING".equals(snapshot.transportState)) {
             label = "缓冲中…";
@@ -151,12 +198,38 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         applyImmersive();
         uiHandler.removeCallbacks(addressRefresher);
         uiHandler.post(addressRefresher);
+        uiHandler.removeCallbacks(clockTicker);
+        uiHandler.post(clockTicker);
     }
 
     @Override
     protected void onPause() {
         uiHandler.removeCallbacks(addressRefresher);
+        uiHandler.removeCallbacks(clockTicker);
         super.onPause();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (isDefaultHome()) {
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    private boolean isDefaultHome() {
+        Intent homeIntent = new Intent(Intent.ACTION_MAIN);
+        homeIntent.addCategory(Intent.CATEGORY_HOME);
+        ResolveInfo info = getPackageManager().resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY);
+        return info != null && info.activityInfo != null
+                && getPackageName().equals(info.activityInfo.packageName)
+                && getClass().getName().equals(info.activityInfo.name);
     }
 
     @Override
@@ -270,9 +343,82 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         }
     }
 
+    private void updateClock() {
+        Date now = new Date();
+        clockTime.setText(clockTimeFormat.format(now));
+        clockDate.setText(clockDateFormat.format(now));
+    }
+
+    private void startWeather() {
+        weatherExecutor = new ScheduledThreadPoolExecutor(1);
+        weatherExecutor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        weatherExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                refreshWeather();
+            }
+        });
+    }
+
+    private void refreshWeather() {
+        boolean success = false;
+        try {
+            final String line = WeatherClient.fetchLine();
+            success = true;
+            Log.i(TAG, "weather: " + line);
+            uiHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (destroyed) {
+                        return;
+                    }
+                    weatherLoaded = true;
+                    weatherText.setText(line);
+                }
+            });
+        } catch (Exception e) {
+            Log.w(TAG, "weather fetch failed: " + e.getMessage());
+            uiHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (!destroyed && !weatherLoaded) {
+                        weatherText.setText(R.string.weather_unavailable);
+                    }
+                }
+            });
+        }
+        if (!destroyed) {
+            try {
+                weatherExecutor.schedule(new Runnable() {
+                    @Override
+                    public void run() {
+                        refreshWeather();
+                    }
+                }, success ? WEATHER_REFRESH_MS : WEATHER_RETRY_MS, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException ignored) {
+            }
+        }
+    }
+
     @Override
     protected void onDestroy() {
+        if (sCurrent == this) {
+            sCurrent = null;
+        }
+        stopReceiver();
+        super.onDestroy();
+    }
+
+    private void stopReceiver() {
+        if (receiverStopped) {
+            return;
+        }
+        receiverStopped = true;
+        destroyed = true;
         uiHandler.removeCallbacksAndMessages(null);
+        if (weatherExecutor != null) {
+            weatherExecutor.shutdownNow();
+        }
         if (controller != null) {
             controller.setUiListener(null);
         }
@@ -292,6 +438,5 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         if (playerView != null) {
             playerView.setPlayer(null);
         }
-        super.onDestroy();
     }
 }
