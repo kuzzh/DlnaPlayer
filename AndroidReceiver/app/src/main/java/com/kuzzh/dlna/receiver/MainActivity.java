@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity implements DmrController.UiListener {
     private static final String TAG = "DlnaReceiver";
-    private static final long NOW_BAR_HIDE_DELAY_MS = 3000L;
+    private static final long NOW_BAR_HIDE_DELAY_MS = 10000L;
     private static final long WEATHER_REFRESH_MS = 30L * 60L * 1000L;
     private static final long WEATHER_RETRY_MS = 60L * 1000L;
     private static MainActivity sCurrent;
@@ -94,6 +94,12 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             getWindow().setStatusBarColor(Color.BLACK);
             getWindow().setNavigationBarColor(Color.BLACK);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams attributes = getWindow().getAttributes();
+            attributes.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(attributes);
         }
         setContentView(R.layout.activity_main);
 
