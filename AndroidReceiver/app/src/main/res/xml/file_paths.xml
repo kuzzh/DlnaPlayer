@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 更新包落在缓存目录，需经 FileProvider 授权安装，避免 file:// 暴露异常 -->
+    <cache-path
+        name="updates"
+        path="." />
+</paths>

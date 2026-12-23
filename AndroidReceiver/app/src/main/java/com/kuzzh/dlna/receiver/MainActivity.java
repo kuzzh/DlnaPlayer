@@ -132,6 +132,7 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         }
         updateIdleInfo();
         onControllerChanged(controller.snapshotOnMainThread());
+        new UpdateManager(this, uiHandler).checkOnce();
     }
 
     private void updateIdleInfo() {

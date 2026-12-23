@@ -19,6 +19,8 @@ final class Upnp {
     static final String RC_SERVICE_TYPE = "urn:schemas-upnp-org:service:RenderingControl:1";
 
     static final String SERVER = "Android/5.0 UPnP/1.0 DlnaReceiver/1.0";
+    // 更新元数据发布在本机 ZServer 的静态目录，与电视同网段可达；不可达时更新检查静默跳过。
+    static final String UPDATE_INFO_URL = "http://192.168.1.248:5001/dlna-receiver/latest.json";
     static final String CONTENT_DIRECTORY = "urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/";
 
     // 协议列表覆盖常见中文视频 App 投屏的 MP4/HLS/TS 及 DlnaPlayer 的本地 HTTP 媒体。
