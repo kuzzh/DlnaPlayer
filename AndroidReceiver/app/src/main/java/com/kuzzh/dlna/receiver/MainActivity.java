@@ -3,6 +3,7 @@ package com.kuzzh.dlna.receiver;
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
@@ -72,6 +73,7 @@ public class MainActivity extends Activity implements DmrController.UiListener {
     private TextView clockTime;
     private TextView clockDate;
     private TextView weatherText;
+    private TextView versionText;
     private final SimpleDateFormat clockTimeFormat = new SimpleDateFormat("HH:mm", Locale.getDefault());
     private final SimpleDateFormat clockDateFormat = new SimpleDateFormat("yyyy年M月d日 EEEE", Locale.CHINA);
     private final SimpleDateFormat wallpaperDateFormat = new SimpleDateFormat("yyyyMMdd", Locale.US);
@@ -131,6 +133,13 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         wallpaperImage = (ImageView) findViewById(R.id.wallpaper_image);
         wallpaperScrim = findViewById(R.id.wallpaper_scrim);
         wallpaperCaption = (TextView) findViewById(R.id.wallpaper_caption);
+        versionText = (TextView) findViewById(R.id.version_text);
+        try {
+            PackageInfo packageInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+            versionText.setText("版本 " + packageInfo.versionName);
+        } catch (Exception e) {
+            versionText.setText("");
+        }
         updateClock();
         lastTickerDate = wallpaperDateFormat.format(new Date());
         startWeather();
