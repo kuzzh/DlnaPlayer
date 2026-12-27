@@ -2,9 +2,11 @@ package com.kuzzh.dlna.receiver;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.PendingIntent;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -19,6 +21,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -26,6 +29,7 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.io.OutputStream;
 
 final class UpdateManager {
     private static final String TAG = "DlnaReceiver";
@@ -318,10 +322,68 @@ final class UpdateManager {
         }
     }
 
-    private void installApk(File apk) {
+    private void installApk(final File apk) {
         if (!isAlive()) {
             return;
         }
+        if (!apk.exists() || apk.length() <= 0) {
+            showInstallErrorDialog("更新文件不存在，请重新下载更新。", apk);
+            return;
+        }
+        Log.i(TAG, "install apk: " + apk.getAbsolutePath() + " size=" + apk.length());
+        // 部分电视的内置安装器不响应 ACTION_VIEW，优先走系统会话安装（Android 5.0 起可用），失败再回退到拉起安装器界面。
+        if (installBySession(apk)) {
+            return;
+        }
+        if (installByView(apk)) {
+            return;
+        }
+        showInstallErrorDialog("无法打开系统安装程序。若电视开启了禁止安装未知应用，请在系统设置中允许后重试。", apk);
+    }
+
+    private boolean installBySession(File apk) {
+        PackageInstaller.Session session = null;
+        try {
+            PackageInstaller installer = activity.getPackageManager().getPackageInstaller();
+            PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+                    PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            params.setAppPackageName(activity.getPackageName());
+            int sessionId = installer.createSession(params);
+            session = installer.openSession(sessionId);
+            try (InputStream input = new FileInputStream(apk)) {
+                try (OutputStream output = session.openWrite("package", 0, apk.length())) {
+                    byte[] buffer = new byte[16384];
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        output.write(buffer, 0, count);
+                    }
+                    session.fsync(output);
+                }
+            }
+            Intent intent = new Intent(activity, UpdateInstallReceiver.class);
+            intent.setAction(UpdateInstallReceiver.ACTION);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                flags |= PendingIntent.FLAG_MUTABLE;
+            }
+            PendingIntent pending = PendingIntent.getBroadcast(activity, 0, intent, flags);
+            session.commit(pending.getIntentSender());
+            Log.i(TAG, "install session committed");
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "session install failed: " + e);
+            return false;
+        } finally {
+            if (session != null) {
+                try {
+                    session.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private boolean installByView(File apk) {
         try {
             Uri uri = FileProvider.getUriForFile(activity,
                     activity.getPackageName() + ".fileprovider", apk);
@@ -329,10 +391,52 @@ final class UpdateManager {
             intent.setDataAndType(uri, "application/vnd.android.package-archive");
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             activity.startActivity(intent);
+            Log.i(TAG, "installer opened by content uri");
+            return true;
         } catch (Exception e) {
-            Log.w(TAG, "open installer failed: " + e.getMessage());
-            showErrorDialog("无法打开安装程序，请稍后重试。");
+            Log.w(TAG, "view install(content) failed: " + e);
         }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            try {
+                // 老系统上的内置安装器常只认文件路径拉起，file:// 在新系统会被平台拦截所以只在旧版本尝试。
+                Intent intent = new Intent(Intent.ACTION_VIEW);
+                intent.setDataAndType(Uri.fromFile(apk), "application/vnd.android.package-archive");
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                activity.startActivity(intent);
+                Log.i(TAG, "installer opened by file uri");
+                return true;
+            } catch (Exception e) {
+                Log.w(TAG, "view install(file) failed: " + e);
+            }
+        }
+        return false;
+    }
+
+    private void showInstallErrorDialog(String message, final File apk) {
+        if (!isAlive()) {
+            return;
+        }
+        AlertDialog dialog = new AlertDialog.Builder(activity)
+                .setTitle("安装失败")
+                .setMessage(message)
+                .setPositiveButton("重试安装", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        installApk(apk);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            @Override
+            public void onShow(DialogInterface d) {
+                AlertDialog alert = (AlertDialog) d;
+                if (alert.getButton(AlertDialog.BUTTON_POSITIVE) != null) {
+                    alert.getButton(AlertDialog.BUTTON_POSITIVE).requestFocus();
+                }
+            }
+        });
+        dialog.show();
     }
 
     private void showErrorDialog(String message) {
