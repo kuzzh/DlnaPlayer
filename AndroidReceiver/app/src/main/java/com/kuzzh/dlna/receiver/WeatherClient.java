@@ -13,17 +13,43 @@ import java.nio.charset.StandardCharsets;
 
 final class WeatherClient {
     private static final String ENDPOINT = "http://wttr.in/?format=j1";
+    private static final String IP_INFO_ENDPOINT = "https://ipinfo.io/json";
+
+    private static final class IpInfo {
+        String city = "";
+        String loc = "";
+    }
 
     private WeatherClient() {
     }
 
     static String fetchLine() throws Exception {
+        // wttr.in 自带 IP 定位曾把本机宽带段标到外省小地点位，改走 ipinfo 坐标定位后按坐标查询，失败再回退旧方式。
+        try {
+            IpInfo ip = fetchIpInfo();
+            if (ip != null && !ip.loc.isEmpty()) {
+                return parse(get("http://wttr.in/" + ip.loc + "?format=j1", 15000), ip.city);
+            }
+        } catch (Exception ignored) {
+        }
+        return parse(get(ENDPOINT, 10000), "");
+    }
+
+    private static IpInfo fetchIpInfo() throws Exception {
+        JSONObject json = new JSONObject(get(IP_INFO_ENDPOINT, 10000));
+        IpInfo info = new IpInfo();
+        info.city = json.optString("city", "").trim();
+        info.loc = json.optString("loc", "").trim();
+        return info.loc.isEmpty() ? null : info;
+    }
+
+    private static String get(String urlText, int readTimeoutMs) throws Exception {
         HttpURLConnection connection = null;
         try {
-            URL url = new URL(ENDPOINT);
+            URL url = new URL(urlText);
             connection = (HttpURLConnection) url.openConnection();
             connection.setConnectTimeout(6000);
-            connection.setReadTimeout(10000);
+            connection.setReadTimeout(readTimeoutMs);
             connection.setUseCaches(false);
             connection.setRequestProperty("User-Agent", "DlnaReceiver/1.0");
             connection.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
@@ -42,7 +68,7 @@ final class WeatherClient {
                 }
                 body = text.toString();
             }
-            return parse(body);
+            return body;
         } finally {
             if (connection != null) {
                 connection.disconnect();
@@ -50,7 +76,7 @@ final class WeatherClient {
         }
     }
 
-    private static String parse(String body) throws Exception {
+    private static String parse(String body, String cityOverride) throws Exception {
         JSONObject root = new JSONObject(body);
         JSONArray conditions = root.getJSONArray("current_condition");
         if (conditions.length() == 0) {
@@ -68,9 +94,9 @@ final class WeatherClient {
             english = descriptions.optJSONObject(0) == null ? "" : descriptions.optJSONObject(0).optString("value", "").trim();
         }
 
-        String city = "";
+        String city = cityOverride == null ? "" : cityOverride.trim();
         JSONArray areas = root.optJSONArray("nearest_area");
-        if (areas != null && areas.length() > 0) {
+        if (city.isEmpty() && areas != null && areas.length() > 0) {
             JSONObject area = areas.optJSONObject(0);
             if (area != null) {
                 city = firstValue(area.optJSONArray("areaName"));
