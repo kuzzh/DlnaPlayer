@@ -1,9 +1,12 @@
 package com.kuzzh.dlna.receiver;
 
 import android.app.Activity;
+import android.content.SharedPreferences;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
@@ -13,16 +16,19 @@ import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.ImageView;
 import android.widget.TextView;
 
 import com.google.android.exoplayer2.ui.PlayerView;
 
+import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity implements DmrController.UiListener {
     private static final String TAG = "DlnaReceiver";
@@ -49,6 +55,7 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         @Override
         public void run() {
             updateClock();
+            checkWallpaperDate();
             uiHandler.postDelayed(this, 1000L);
         }
     };
@@ -56,6 +63,9 @@ public class MainActivity extends Activity implements DmrController.UiListener {
     private PlayerView playerView;
     private View idlePanel;
     private View nowBar;
+    private ImageView wallpaperImage;
+    private View wallpaperScrim;
+    private TextView wallpaperCaption;
     private TextView idleDeviceName;
     private TextView idleAddress;
     private TextView statusText;
@@ -64,6 +74,7 @@ public class MainActivity extends Activity implements DmrController.UiListener {
     private TextView weatherText;
     private final SimpleDateFormat clockTimeFormat = new SimpleDateFormat("HH:mm", Locale.getDefault());
     private final SimpleDateFormat clockDateFormat = new SimpleDateFormat("yyyy年M月d日 EEEE", Locale.CHINA);
+    private final SimpleDateFormat wallpaperDateFormat = new SimpleDateFormat("yyyyMMdd", Locale.US);
 
     private DmrController controller;
     private GenaManager genaManager;
@@ -73,6 +84,11 @@ public class MainActivity extends Activity implements DmrController.UiListener {
     private String lastMediaKey;
     private String lastTransportState;
     private ScheduledThreadPoolExecutor weatherExecutor;
+    private ScheduledThreadPoolExecutor wallpaperExecutor;
+    private final AtomicBoolean wallpaperFetching = new AtomicBoolean(false);
+    private Bitmap currentWallpaper;
+    private String lastTickerDate;
+    private boolean showingHome = true;
     private volatile boolean destroyed;
     private boolean weatherLoaded;
     private boolean receiverStopped;
@@ -112,8 +128,13 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         clockTime = (TextView) findViewById(R.id.clock_time);
         clockDate = (TextView) findViewById(R.id.clock_date);
         weatherText = (TextView) findViewById(R.id.weather_text);
+        wallpaperImage = (ImageView) findViewById(R.id.wallpaper_image);
+        wallpaperScrim = findViewById(R.id.wallpaper_scrim);
+        wallpaperCaption = (TextView) findViewById(R.id.wallpaper_caption);
         updateClock();
+        lastTickerDate = wallpaperDateFormat.format(new Date());
         startWeather();
+        startWallpaper();
 
         uuid = Upnp.getDeviceUuid(this);
         controller = new DmrController(this);
@@ -161,11 +182,15 @@ public class MainActivity extends Activity implements DmrController.UiListener {
             nowBar.setVisibility(View.GONE);
             playerView.setVisibility(View.GONE);
             idlePanel.setVisibility(View.VISIBLE);
+            showingHome = true;
+            updateCaptionVisibility();
             lastMediaKey = null;
             lastTransportState = snapshot.transportState;
             updateIdleInfo();
             return;
         }
+        showingHome = false;
+        wallpaperCaption.setVisibility(View.GONE);
         idlePanel.setVisibility(View.GONE);
         playerView.setVisibility(View.VISIBLE);
         String label;
@@ -407,6 +432,174 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         }
     }
 
+    private File wallpaperFile() {
+        return new File(getCacheDir(), "wallpaper.jpg");
+    }
+
+    private SharedPreferences wallpaperPrefs() {
+        return getSharedPreferences("dlna_receiver", MODE_PRIVATE);
+    }
+
+    private void startWallpaper() {
+        wallpaperExecutor = new ScheduledThreadPoolExecutor(1);
+        wallpaperExecutor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        if (!wallpaperFetching.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            wallpaperExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        applyCachedWallpaper();
+                        refreshWallpaperFromNetwork();
+                    } finally {
+                        wallpaperFetching.set(false);
+                    }
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            wallpaperFetching.set(false);
+        }
+    }
+
+    private void queueWallpaperRefresh() {
+        if (wallpaperExecutor == null || destroyed) {
+            return;
+        }
+        if (!wallpaperFetching.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            wallpaperExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        refreshWallpaperFromNetwork();
+                    } finally {
+                        wallpaperFetching.set(false);
+                    }
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            wallpaperFetching.set(false);
+        }
+    }
+
+    private void checkWallpaperDate() {
+        String today = wallpaperDateFormat.format(new Date());
+        if (lastTickerDate == null) {
+            lastTickerDate = today;
+            return;
+        }
+        if (!today.equals(lastTickerDate)) {
+            lastTickerDate = today;
+            // 跨日后桌面仍开着时也要换图，不能只在下次启动才刷新。
+            queueWallpaperRefresh();
+        }
+    }
+
+    private void applyCachedWallpaper() {
+        File file = wallpaperFile();
+        if (!file.exists() || file.length() <= 0) {
+            return;
+        }
+        String title = wallpaperPrefs().getString("wallpaper_title", "");
+        Bitmap bitmap = decodeSampled(file);
+        if (bitmap != null) {
+            postWallpaper(bitmap, title);
+        }
+    }
+
+    private void refreshWallpaperFromNetwork() {
+        try {
+            BingWallpaper.Info info = BingWallpaper.fetchToday();
+            SharedPreferences prefs = wallpaperPrefs();
+            String savedDate = prefs.getString("wallpaper_date", "");
+            File file = wallpaperFile();
+            boolean sameDay = info.startDate.equals(savedDate) && file.exists() && file.length() > 0;
+            if (!sameDay) {
+                File temp = new File(getCacheDir(), "wallpaper.jpg.tmp");
+                // 先完整下载到临时文件再替换，下载中断不会毁掉正在显示的旧壁纸。
+                BingWallpaper.download(info.imageUrl, temp);
+                if (file.exists()) {
+                    file.delete();
+                }
+                if (!temp.renameTo(file)) {
+                    temp.delete();
+                    throw new IllegalStateException("save wallpaper failed");
+                }
+                prefs.edit()
+                        .putString("wallpaper_date", info.startDate)
+                        .putString("wallpaper_title", info.title)
+                        .apply();
+            }
+            Bitmap bitmap = decodeSampled(file);
+            if (bitmap != null) {
+                postWallpaper(bitmap, info.title);
+            }
+            Log.i(TAG, "wallpaper: " + info.startDate + " " + info.title);
+        } catch (Exception e) {
+            Log.w(TAG, "wallpaper fetch failed: " + e.getMessage());
+        }
+    }
+
+    private Bitmap decodeSampled(File file) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return null;
+            }
+            int reqWidth = Math.min(getResources().getDisplayMetrics().widthPixels, 1920);
+            int reqHeight = Math.min(getResources().getDisplayMetrics().heightPixels, 1080);
+            // 老电视内存有限，按接近屏幕的尺寸采样解码，避免整图解码溢出。
+            int sampleSize = 1;
+            while (bounds.outHeight / (sampleSize * 2) >= reqHeight
+                    && bounds.outWidth / (sampleSize * 2) >= reqWidth) {
+                sampleSize *= 2;
+            }
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = sampleSize;
+            return BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+        } catch (Exception e) {
+            Log.w(TAG, "wallpaper decode failed: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private void postWallpaper(final Bitmap bitmap, final String title) {
+        uiHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed) {
+                    bitmap.recycle();
+                    return;
+                }
+                Bitmap previous = currentWallpaper;
+                currentWallpaper = bitmap;
+                wallpaperImage.setImageBitmap(bitmap);
+                wallpaperImage.setVisibility(View.VISIBLE);
+                wallpaperScrim.setVisibility(View.VISIBLE);
+                wallpaperCaption.setText(title == null ? "" : title);
+                updateCaptionVisibility();
+                if (previous != null && previous != bitmap) {
+                    previous.recycle();
+                }
+            }
+        });
+    }
+
+    private void updateCaptionVisibility() {
+        if (wallpaperCaption == null) {
+            return;
+        }
+        CharSequence text = wallpaperCaption.getText();
+        boolean visible = showingHome && text != null && text.length() > 0;
+        wallpaperCaption.setVisibility(visible ? View.VISIBLE : View.GONE);
+    }
+
     @Override
     protected void onDestroy() {
         if (sCurrent == this) {
@@ -425,6 +618,13 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         uiHandler.removeCallbacksAndMessages(null);
         if (weatherExecutor != null) {
             weatherExecutor.shutdownNow();
+        }
+        if (wallpaperExecutor != null) {
+            wallpaperExecutor.shutdownNow();
+        }
+        if (currentWallpaper != null) {
+            currentWallpaper.recycle();
+            currentWallpaper = null;
         }
         if (controller != null) {
             controller.setUiListener(null);

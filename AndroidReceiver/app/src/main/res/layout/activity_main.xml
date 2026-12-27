@@ -22,6 +22,20 @@
         android:layout_marginBottom="-220dp"
         android:background="@drawable/bg_glow_violet" />
 
+    <ImageView
+        android:id="@+id/wallpaper_image"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="centerCrop"
+        android:visibility="gone" />
+
+    <View
+        android:id="@+id/wallpaper_scrim"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/bg_wallpaper_scrim"
+        android:visibility="gone" />
+
     <com.google.android.exoplayer2.ui.PlayerView
         android:id="@+id/player_view"
         android:layout_width="match_parent"
@@ -154,6 +168,24 @@
                 android:textSize="10sp" />
         </LinearLayout>
     </LinearLayout>
+
+    <TextView
+        android:id="@+id/wallpaper_caption"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|start"
+        android:layout_marginLeft="28dp"
+        android:layout_marginBottom="18dp"
+        android:ellipsize="end"
+        android:maxWidth="540dp"
+        android:shadowColor="#FF000000"
+        android:shadowDx="0"
+        android:shadowDy="1"
+        android:shadowRadius="2"
+        android:singleLine="true"
+        android:textColor="#B9CBE4"
+        android:textSize="11sp"
+        android:visibility="gone" />
 
     <LinearLayout
         android:id="@+id/now_bar"
