@@ -18,6 +18,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.ImageView;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import com.google.android.exoplayer2.ui.PlayerView;
@@ -57,6 +58,7 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         public void run() {
             updateClock();
             checkWallpaperDate();
+            updateProgress();
             uiHandler.postDelayed(this, 1000L);
         }
     };
@@ -74,6 +76,10 @@ public class MainActivity extends Activity implements DmrController.UiListener {
     private TextView clockDate;
     private TextView weatherText;
     private TextView versionText;
+    private View progressBarContainer;
+    private TextView currentTimeText;
+    private TextView durationTimeText;
+    private ProgressBar playbackProgress;
     private final SimpleDateFormat clockTimeFormat = new SimpleDateFormat("HH:mm", Locale.getDefault());
     private final SimpleDateFormat clockDateFormat = new SimpleDateFormat("yyyy年M月d日 EEEE", Locale.CHINA);
     private final SimpleDateFormat wallpaperDateFormat = new SimpleDateFormat("yyyyMMdd", Locale.US);
@@ -134,6 +140,10 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         wallpaperScrim = findViewById(R.id.wallpaper_scrim);
         wallpaperCaption = (TextView) findViewById(R.id.wallpaper_caption);
         versionText = (TextView) findViewById(R.id.version_text);
+        progressBarContainer = findViewById(R.id.progress_bar_container);
+        currentTimeText = (TextView) findViewById(R.id.current_time_text);
+        durationTimeText = (TextView) findViewById(R.id.duration_time_text);
+        playbackProgress = (ProgressBar) findViewById(R.id.playback_progress);
         try {
             PackageInfo packageInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
             versionText.setText("版本 " + packageInfo.versionName);
@@ -190,6 +200,7 @@ public class MainActivity extends Activity implements DmrController.UiListener {
             uiHandler.removeCallbacks(nowBarHider);
             nowBar.setVisibility(View.GONE);
             playerView.setVisibility(View.GONE);
+            progressBarContainer.setVisibility(View.GONE);
             idlePanel.setVisibility(View.VISIBLE);
             showingHome = true;
             updateCaptionVisibility();
@@ -231,6 +242,7 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         }
         lastMediaKey = mediaKey;
         lastTransportState = snapshot.transportState;
+        updateProgress();
     }
 
     @Override
@@ -388,6 +400,34 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         Date now = new Date();
         clockTime.setText(clockTimeFormat.format(now));
         clockDate.setText(clockDateFormat.format(now));
+    }
+
+    private void updateProgress() {
+        if (controller == null || progressBarContainer == null) {
+            return;
+        }
+        DmrController.Snapshot snapshot = controller.snapshotOnMainThread();
+        boolean hasMedia = snapshot.uri != null && !snapshot.uri.isEmpty();
+        boolean home = !hasMedia || "STOPPED".equals(snapshot.transportState);
+        progressBarContainer.setVisibility(home ? View.GONE : View.VISIBLE);
+        if (home) {
+            return;
+        }
+        // 进度由每秒 tick 统一刷新，快进/暂停后一秒内即可看到位置变化。
+        long duration = Math.max(0L, snapshot.durationMs);
+        long position = Math.max(0L, snapshot.positionMs);
+        if (duration > 0L && position > duration) {
+            position = duration;
+        }
+        currentTimeText.setText(Upnp.formatTime(position));
+        durationTimeText.setText(Upnp.formatTime(duration));
+        if (duration > 0L) {
+            playbackProgress.setMax((int) Math.min(duration, Integer.MAX_VALUE));
+            playbackProgress.setProgress((int) position);
+        } else {
+            playbackProgress.setMax(1);
+            playbackProgress.setProgress(0);
+        }
     }
 
     private void startWeather() {
