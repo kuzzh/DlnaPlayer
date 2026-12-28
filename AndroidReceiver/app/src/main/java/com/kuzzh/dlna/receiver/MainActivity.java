@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
@@ -96,6 +97,9 @@ public class MainActivity extends Activity implements DmrController.UiListener {
     private final AtomicBoolean wallpaperFetching = new AtomicBoolean(false);
     private Bitmap currentWallpaper;
     private String lastTickerDate;
+    private long lastPositionMs = -1L;
+    private long progressVisibleUntilMs;
+    private String lastProgressUri;
     private boolean showingHome = true;
     private volatile boolean destroyed;
     private boolean weatherLoaded;
@@ -409,15 +413,34 @@ public class MainActivity extends Activity implements DmrController.UiListener {
         DmrController.Snapshot snapshot = controller.snapshotOnMainThread();
         boolean hasMedia = snapshot.uri != null && !snapshot.uri.isEmpty();
         boolean home = !hasMedia || "STOPPED".equals(snapshot.transportState);
-        progressBarContainer.setVisibility(home ? View.GONE : View.VISIBLE);
         if (home) {
+            progressBarContainer.setVisibility(View.GONE);
+            lastPositionMs = -1L;
+            progressVisibleUntilMs = 0L;
+            lastProgressUri = null;
             return;
         }
-        // 进度由每秒 tick 统一刷新，快进/暂停后一秒内即可看到位置变化。
         long duration = Math.max(0L, snapshot.durationMs);
         long position = Math.max(0L, snapshot.positionMs);
         if (duration > 0L && position > duration) {
             position = duration;
+        }
+        if (!snapshot.uri.equals(lastProgressUri)) {
+            lastProgressUri = snapshot.uri;
+            lastPositionMs = -1L;
+            progressVisibleUntilMs = 0L;
+        }
+        long now = SystemClock.uptimeMillis();
+        // 播放位置跳变超过 3 秒即视为一次快进/快退，短暂显示进度条后按常规播放器那样自动隐藏。
+        if (lastPositionMs >= 0L && Math.abs(position - lastPositionMs) > 3000L) {
+            progressVisibleUntilMs = now + 3000L;
+        }
+        boolean paused = "PAUSED_PLAYBACK".equals(snapshot.transportState);
+        boolean show = paused || now < progressVisibleUntilMs;
+        progressBarContainer.setVisibility(show ? View.VISIBLE : View.GONE);
+        lastPositionMs = position;
+        if (!show) {
+            return;
         }
         currentTimeText.setText(Upnp.formatTime(position));
         durationTimeText.setText(Upnp.formatTime(duration));
